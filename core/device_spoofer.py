@@ -576,13 +576,34 @@ class HeaderSpoofer:
                     except Exception:
                         pass
 
-            async def _patched_ws_connect(http_self, url, *, compress=0, **kwargs):
-                headers = dict(kwargs.pop('headers', None) or {})
+            async def _patched_ws_connect(http_self, url, *, compress=0):
+                # HTTPClient.ws_connect takes no headers kwarg: it builds a
+                # minimal dict (User-Agent only) and calls the private
+                # session.ws_connect. Wrap that call so the upgrade handshake
+                # carries the same coherent identity as REST.
+                sess = getattr(http_self, "_HTTPClient__session", None)
+                if sess is None:
+                    return await _original_ws(http_self, url, compress=compress)
+                orig_sess_ws = sess.ws_connect
+
+                def _merging_ws_connect(target, **skw):
+                    try:
+                        h = dict(skw.pop('headers', None) or {})
+                        h.update(gateway_headers(_spoofer._profile_name))
+                        skw['headers'] = h
+                    except Exception:
+                        pass
+                    return orig_sess_ws(target, **skw)
+
+                sess.ws_connect = _merging_ws_connect
                 try:
-                    headers.update(gateway_headers(_spoofer._profile_name))
-                except Exception:
-                    pass
-                return await _original_ws(http_self, url, compress=compress, headers=headers, **kwargs)
+                    return await _original_ws(http_self, url, compress=compress)
+                finally:
+                    try:
+                        if getattr(http_self, "_HTTPClient__session", None) is sess:
+                            sess.ws_connect = orig_sess_ws
+                    except Exception:
+                        pass
 
             HTTPClient.request = _patched_request
             HTTPClient.request._despise_patched = True
