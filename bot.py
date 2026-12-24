@@ -24,23 +24,17 @@ if _cli_args.host_id:
 def _token_health(token):
     """REST pre-flight so a dead token fails once, loudly, at startup.
 
-    Discord answers a revoked/reset user token with 401 on every endpoint
-    while an already-open gateway session can stay up — which used to show
-    up as a 401 traceback on every single command reply.
+    Uses the same coherent client headers + fingerprint + TLS impersonation
+    as every other request. A bare urllib UA can itself trip Discord's
+    identity check and invalidate a fresh token before the gateway connects.
     """
-    import json
-    import urllib.error
-    import urllib.request
+    import asyncio
 
-    req = urllib.request.Request(
-        "https://discord.com/api/v9/users/@me",
-        headers={"Authorization": token, "User-Agent": "Mozilla/5.0"},
-    )
     try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            return resp.status, json.loads(resp.read(4000) or b"{}")
-    except urllib.error.HTTPError as exc:
-        return exc.code, exc.read(200).decode(errors="replace")
+        from core import api as _api
+
+        status, body = asyncio.run(_api.request("GET", "/users/@me", token))
+        return status, body
     except Exception as exc:
         return None, f"{type(exc).__name__}: {exc}"
 
@@ -279,13 +273,14 @@ def main():
         _v = _versions.resolve()
         print(
             f"[*] client versions: build={_v['build_number']} "
-            f"chrome={_v['chrome_major']}" + ("" if _v["live"] else " (offline fallback)")
+            f"web_chrome={_v['chrome_major']} "
+            f"desktop={_v.get('desktop_version')} "
+            f"electron={_v.get('electron_version')} "
+            f"chromium={_v.get('chromium_version')}"
+            + ("" if _v["live"] else " (offline fallback)")
         )
     except Exception as _exc:
         print(f"[!] client version lookup skipped: {_exc}")
-
-    # Spoofers are only initialized when session commands are used
-    # No auto-start spoofing
 
     try:
         bot.run(token, bot=False)

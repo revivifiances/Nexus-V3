@@ -64,11 +64,28 @@ async def refresh(force: bool = False):
             pass
 
 
+def _active_profile():
+    try:
+        from core.gateway_spoofer import get_gateway_spoofer
+
+        return (get_gateway_spoofer().get_platform() or "desktop").lower()
+    except Exception:
+        return "desktop"
+
+
 def _live_ua():
+    try:
+        from core import device_spoofer
+
+        ua = device_spoofer.profile_ua(_active_profile())
+        if ua:
+            return ua
+    except Exception:
+        pass
     try:
         from core import versions as _versions
 
-        return _versions.modernize_ua(_UA)
+        return _versions.desktop_ua()
     except Exception:
         return _UA
 
@@ -77,9 +94,29 @@ def _live_impersonate():
     try:
         from core import versions as _versions
 
-        return _versions.tls_impersonate()
+        return _versions.tls_impersonate(_active_profile())
     except Exception:
         return "chrome120"
+
+
+def reset():
+    """Drop the cached fingerprint/cookies (used on session profile switch)."""
+    global _fingerprint, _cookies, _fetched_at
+    _fingerprint = ""
+    _cookies = ""
+    _fetched_at = 0.0
+
+
+def _fetch_headers(include_encoding: bool = True):
+    try:
+        from core import device_spoofer
+
+        h = device_spoofer.fingerprint_headers(_active_profile())
+        if not include_encoding:
+            h = {k: v for k, v in h.items() if k != "Accept-Encoding"}
+        return h
+    except Exception:
+        return {"User-Agent": _live_ua(), "Accept": "*/*"}
 
 
 async def _fetch():
@@ -94,10 +131,7 @@ async def _fetch():
         def _get():
             try:
                 with _TlsSession(impersonate=_live_impersonate(), timeout=_FETCH_TIMEOUT) as s:
-                    r = s.get(
-                        _EXPERIMENTS_URL,
-                        headers={"User-Agent": _live_ua(), "Accept": "application/json"},
-                    )
+                    r = s.get(_EXPERIMENTS_URL, headers=_fetch_headers(True))
                     if r.status_code != 200:
                         return "", ""
                     try:
@@ -130,7 +164,7 @@ async def _fetch():
         async with aiohttp.ClientSession(timeout=timeout) as session:
             async with session.get(
                 _EXPERIMENTS_URL,
-                headers={"User-Agent": _live_ua(), "Accept": "application/json"},
+                headers=_fetch_headers(False),
             ) as resp:
                 if resp.status != 200:
                     return "", ""

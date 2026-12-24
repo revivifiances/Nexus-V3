@@ -10,9 +10,19 @@ import aiohttp
 DESKTOP_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
-    "discord/1.0.9236 Chrome/138.0.7204.251 Electron/37.6.0 Safari/537.36"
+    "discord/1.0.9275 Chrome/152.0.7977.169 Electron/44.13.2 Safari/537.36"
 )
 DISCORD_URL = "https://discord.com"
+
+
+def _desktop_ua() -> str:
+    try:
+        from core import device_spoofer
+
+        ua = device_spoofer.profile_ua("desktop")
+        return ua or DESKTOP_UA
+    except Exception:
+        return DESKTOP_UA
 
 
 def is_captcha_response(body: dict) -> bool:
@@ -87,7 +97,7 @@ async def _solve_yescaptcha(sitekey: str, site_url: str, rqdata: Optional[str]) 
         "websiteURL": site_url,
         "websiteKey": sitekey,
         "isInvisible": False,
-        "userAgent": DESKTOP_UA,
+        "userAgent": _desktop_ua(),
     }
     if rqdata:
         task["rqdata"] = rqdata
@@ -129,7 +139,7 @@ async def _solve_capsolver(sitekey: str, site_url: str, rqdata: Optional[str]) -
         "type": "HCaptchaTaskProxyless",
         "websiteURL": site_url,
         "websiteKey": sitekey,
-        "userAgent": DESKTOP_UA,
+        "userAgent": _desktop_ua(),
     }
     if rqdata:
         task["rqdata"] = rqdata

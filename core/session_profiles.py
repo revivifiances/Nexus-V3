@@ -35,14 +35,14 @@ PLATFORM_PROFILES = {
     "desktop": {
         "platform": "desktop", "os": "Windows", "browser": "Discord Client",
         "device": "", "system_locale": "en-US",
-        "browser_user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-        "browser_version": "124.0.0.0", "os_version": "10", "referrer": "", "referring_domain": "",
+        "browser_user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) discord/1.0.9275 Chrome/152.0.7977.169 Electron/44.13.2 Safari/537.36",
+        "browser_version": "44.13.2", "os_version": "10.0.26100", "referrer": "", "referring_domain": "",
     },
     "web": {
-        "platform": "web", "os": "Windows", "browser": "Discord Web",
+        "platform": "web", "os": "Windows", "browser": "Chrome",
         "device": "", "system_locale": "en-US",
-        "browser_user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-        "browser_version": "124.0.0.0", "os_version": "10", "referrer": "", "referring_domain": "",
+        "browser_user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/160.0.0.0 Safari/537.36",
+        "browser_version": "160.0.0.0", "os_version": "10", "referrer": "", "referring_domain": "",
     },
     "ios": {
         "platform": "ios", "os": "iOS", "browser": "Discord iOS",

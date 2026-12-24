@@ -8,33 +8,37 @@ Based on examples/spoofer/spoof.py but refactored to avoid global state issues.
 import json
 from typing import Optional, Dict, Any
 
-# What the current real client sends in IDENTIFY. Omitting it is one of the
-# signals that separates a spoofed connection from a genuine one.
-CAPABILITIES = 1734653
+# What the current real desktop client sends in IDENTIFY (1.0.9275 era).
+# Omitting it is one of the signals that separates a spoofed connection from
+# a genuine one.
+CAPABILITIES = 1767421
 
-# Platform configurations adapted from spoof.py
+# Platform configurations adapted from spoof.py. Live versions/UA for
+# desktop/web are filled in from device_spoofer.identify_properties().
 PLATFORM_CONFIGS = {
     "desktop": {
         "os": "Windows",
         "browser": "Discord Client",
         "device": "",
         "system_locale": "en-US",
-        "browser_user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-        "browser_version": "124.0.0.0",
-        "os_version": "10",
+        "browser_user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) discord/1.0.9275 Chrome/152.0.7977.169 Electron/44.13.2 Safari/537.36",
+        "browser_version": "44.13.2",
+        "os_version": "10.0.26100",
         "referrer": "",
         "referring_domain": "",
+        "release_channel": "stable",
     },
     "web": {
         "os": "Windows",
-        "browser": "Discord Web",
+        "browser": "Chrome",
         "device": "",
         "system_locale": "en-US",
-        "browser_user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-        "browser_version": "124.0.0.0",
+        "browser_user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/160.0.0.0 Safari/537.36",
+        "browser_version": "160.0.0.0",
         "os_version": "10",
         "referrer": "",
         "referring_domain": "",
+        "release_channel": "stable",
     },
     "ios": {
         "os": "iOS",
@@ -119,9 +123,21 @@ class GatewaySpoofer:
     def set_platform(self, platform: str):
         """Set the platform used by subsequent Gateway IDENTIFY payloads."""
         platform = platform.lower().strip()
+        if platform == "pc":
+            platform = "desktop"
         if platform not in PLATFORM_CONFIGS:
             raise ValueError(f"Unknown platform: {platform}")
+        changed = platform != self._platform
         self._platform = platform
+        if changed:
+            try:
+                from core import fingerprint as _fp
+
+                reset = getattr(_fp, "reset", None)
+                if callable(reset):
+                    reset()
+            except Exception:
+                pass
         
     def get_platform(self) -> str:
         """Get the currently selected platform."""
@@ -156,47 +172,43 @@ class GatewaySpoofer:
             async def _patched_identify(self):
                 platform = spoofer.get_platform()
                 props = spoofer.get_platform_config(platform)
-                # 1.7.3 schema ($ keys) + new schema (plain keys, despise).
-                # Every field a real client sends, because a payload missing
-                # capabilities/client_state (or carrying a stale build number)
-                # is how IDENTIFY ends in 4004 + a revoked token.
+                # One identity source shared with REST X-Super-Properties:
+                # same UA, Electron/Chrome versions, client_build_number,
+                # native build, launch/heartbeat ids.
                 try:
+                    from core import device_spoofer as _ds
+
+                    full_props = _ds.identify_properties(platform)
+                except Exception:
                     from core import versions as _versions
 
-                    build_number = _versions.build_number()
-                    user_agent = _versions.modernize_ua(
-                        props.get("browser_user_agent", "")
-                    )
-                except Exception:
-                    build_number = 693686
-                    user_agent = props.get("browser_user_agent", "")
-                browser_version = ""
-                import re as _re
-
-                _m = _re.search(r"Chrome/([0-9.]+)", user_agent or "")
-                # Chromium surfaces report the Chrome version they run;
-                # mobile/VR/console UAs have no Chrome/ token, so they keep
-                # whatever the profile pins.
-                browser_version = _m.group(1) if _m else props.get("browser_version", "")
-                full_props = {
-                    "$os": props.get("os", "Windows"),
-                    "$browser": props.get("browser", "Discord Client"),
-                    "$device": props.get("device", ""),
-                    "$referrer": props.get("referrer", ""),
-                    "$referring_domain": props.get("referring_domain", ""),
-                    # plain-key duplicates for newer gateway parsing
-                    "os": props.get("os", "Windows"),
-                    "browser": props.get("browser", "Discord Client"),
-                    "device": props.get("device", ""),
-                    "system_locale": props.get("system_locale", "en-US"),
-                    "browser_user_agent": user_agent,
-                    "browser_version": browser_version,
-                    "os_version": props.get("os_version", ""),
-                    "referrer": props.get("referrer", ""),
-                    "referring_domain": props.get("referring_domain", ""),
-                    "release_channel": props.get("release_channel", "stable"),
-                    "client_build_number": build_number,
-                }
+                    full_props = {
+                        "os": props.get("os", "Windows"),
+                        "browser": props.get("browser", "Discord Client"),
+                        "device": props.get("device", ""),
+                        "system_locale": props.get("system_locale", "en-US"),
+                        "browser_user_agent": props.get("browser_user_agent", ""),
+                        "browser_version": props.get("browser_version", ""),
+                        "os_version": props.get("os_version", ""),
+                        "referrer": props.get("referrer", ""),
+                        "referring_domain": props.get("referring_domain", ""),
+                        "release_channel": props.get("release_channel", "stable"),
+                        "client_build_number": _versions.build_number(),
+                    }
+                # Modern clients send plain-key desktop properties. Keep the
+                # legacy $-key mirror only for the VR profile (the VR test /
+                # spoof shape depends on it); desktop must be 1:1 with the
+                # official client payload.
+                full_props = dict(full_props)
+                if platform == "vr":
+                    full_props.update({
+                        "$os": full_props.get("os", "Windows"),
+                        "$browser": full_props.get("browser", "Discord Client"),
+                        "$device": full_props.get("device", ""),
+                        "$referrer": full_props.get("referrer", ""),
+                        "$referring_domain": full_props.get("referring_domain", ""),
+                    })
+                build_number = full_props.get("client_build_number")
                 print(f"[GatewaySpoofer] IDENTIFY as {platform}: {full_props.get('browser')} / {full_props.get('browser_user_agent')} (build {build_number})")
                 payload = {
                     "op": self.IDENTIFY,
@@ -206,7 +218,15 @@ class GatewaySpoofer:
                         "compress": False,
                         "large_threshold": 250,
                         "capabilities": CAPABILITIES,
-                        "client_state": {"guild_versions": {}, "api_code_version": 0},
+                        "client_state": {
+                            "guild_versions": {},
+                            "highest_last_message_id": "0",
+                            "read_state_version": 0,
+                            "user_guild_settings_version": -1,
+                            "user_settings_version": -1,
+                            "private_channels_version": "0",
+                            "api_code_version": 0,
+                        },
                         "guild_subscriptions": self._connection.guild_subscriptions,
                     },
                 }

@@ -37,8 +37,11 @@ def _chrome_major(ua: str) -> str:
 
 
 def _client_hints(ua: str, os_name: str, mobile: bool) -> dict:
-    """sec-ch-ua family. Only real Chromium UAs send these; consoles and
-    the Discord mobile UAs do not, so omit them there."""
+    """sec-ch-ua family (compat helper; full set lives in device_spoofer)."""
+    from core import device_spoofer as _ds
+
+    if "discord/" in (ua or ""):
+        return _ds.client_hints("desktop")
     if "Chrome/" not in (ua or ""):
         return {}
     major = _chrome_major(ua)
@@ -51,7 +54,7 @@ def _client_hints(ua: str, os_name: str, mobile: bool) -> dict:
     return {
         "Sec-Ch-Ua": (
             f'"Chromium";v="{major}", "Google Chrome";v="{major}", '
-            '"Not=A?Brand";v="99"'
+            '"Not=A?Brand";v="24"'
         ),
         "Sec-Ch-Ua-Mobile": "?1" if mobile else "?0",
         "Sec-Ch-Ua-Platform": platform_hint,
@@ -92,7 +95,6 @@ def headers(
     name = (profile or _active_profile_name() or "desktop").lower().strip()
     if name not in _ds._PROFILES:
         name = "desktop"
-    prof = _ds._PROFILES[name]
 
     spoofer = _spoofers.get(name)
     if spoofer is None:
@@ -101,29 +103,16 @@ def headers(
         spoofer = _ds.HeaderSpoofer(token="", profile=name)
         _spoofers[name] = spoofer
 
-    # Keep the REST UA / client hints on the same Chrome major as the
-    # X-Super-Properties block (which already modernizes it).
-    ua = _ds._ua_for(prof)
-    mobile = name in ("ios", "android")
-    h = {
-        "Authorization": token,
-        "Content-Type": "application/json",
-        "User-Agent": ua,
-        "Accept": "*/*",
-        "Accept-Language": f"{prof['locale']},en;q=0.9",
-        "Accept-Encoding": "gzip, deflate, br",
-        "Origin": "https://discord.com",
-        "Referer": "https://discord.com/channels/@me",
-        "Sec-Fetch-Dest": "empty",
-        "Sec-Fetch-Mode": "cors",
-        "Sec-Fetch-Site": "same-origin",
-        "X-Debug-Options": "bugReporterEnabled",
-        "X-Discord-Locale": prof["locale"],
-        "X-Discord-Timezone": prof["timezone"],
-        "X-Installation-ID": spoofer._installation_id,
-        "X-Super-Properties": spoofer._build_xsp(),
-    }
-    h.update(_client_hints(ua, prof["os"], mobile))
+    # One identity source: the same UA, client hints, installation id and
+    # X-Super-Properties the gateway spoofer identifies with.
+    h = _ds.request_headers(
+        name,
+        spoofer._installation_id,
+        "application/json",
+        include_fingerprint=True,
+        include_encoding=True,
+    )
+    h["Authorization"] = token
     if referer:
         h["Referer"] = referer
     if context_location is False:
@@ -135,11 +124,6 @@ def headers(
             else {"location": str(context_location)}
         )
         h["X-Context-Properties"] = b64_context(payload)
-    fp_value, cookies = _fp.get_cached()
-    if fp_value:
-        h["X-Fingerprint"] = fp_value
-    if cookies:
-        h["Cookie"] = cookies
     if extra:
         h.update(extra)
     return h

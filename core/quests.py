@@ -1,11 +1,9 @@
 
 
 import asyncio
-import base64
 import json
 import re
 import time
-import uuid
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -29,115 +27,23 @@ TASK_TYPES = (
     "ACHIEVEMENT_IN_ACTIVITY",
 )
 
-DESKTOP_UA = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) "
-    "discord/1.0.9236 Chrome/138.0.7204.251 Electron/37.6.0 Safari/537.36"
-)
-ANDROID_UA = "Discord-Android/316011;RNA"
-
-_LAUNCH_ID = str(uuid.uuid4())
-_HEARTBEAT_SESSION = str(uuid.uuid4())
-_BUILD_NUMBER = 539951
-
-
-def _super_properties(android: bool = False) -> str:
-    if android:
-        props = {
-            "os": "Android",
-            "browser": "Discord Android",
-            "device": "b0q",
-            "system_locale": "en-US",
-            "has_client_mods": False,
-            "client_version": "316.11 - rn",
-            "release_channel": "googleRelease",
-            "device_vendor_id": str(uuid.uuid4()),
-            "design_id": 2,
-            "browser_user_agent": "",
-            "browser_version": "",
-            "os_version": "28",
-            "client_build_number": 5169,
-            "client_event_source": None,
-            "client_launch_id": _LAUNCH_ID,
-            "client_app_state": "active",
-            "client_heartbeat_session_id": _HEARTBEAT_SESSION,
-        }
-    else:
-        props = {
-            "os": "Windows",
-            "browser": "Discord Client",
-            "release_channel": "stable",
-            "client_version": "1.0.9236",
-            "os_version": "10.0.19045",
-            "os_arch": "x64",
-            "app_arch": "x64",
-            "system_locale": "en-US",
-            "has_client_mods": False,
-            "client_launch_id": _LAUNCH_ID,
-            "browser_user_agent": DESKTOP_UA,
-            "browser_version": "37.6.0",
-            "os_sdk_version": "19045",
-            "client_build_number": _BUILD_NUMBER,
-            "native_build_number": 81687,
-            "client_event_source": None,
-            "launch_signature": str(uuid.uuid4()),
-            "client_heartbeat_session_id": _HEARTBEAT_SESSION,
-            "client_app_state": "focused",
-        }
-    return base64.b64encode(json.dumps(props, separators=(",", ":")).encode()).decode()
-
-
 def quest_headers(token: str, android: bool = False) -> dict:
-    h = {
-        "Authorization": token,
-        "Content-Type": "application/json",
-        "accept-language": "en-US",
-        "x-debug-options": "bugReporterEnabled",
-        "x-discord-locale": "en-US",
-        "x-discord-timezone": "America/New_York",
-        "x-super-properties": _super_properties(android),
-    }
-    if android:
-        h["User-Agent"] = ANDROID_UA
-    else:
-        h.update(
-            {
-                "User-Agent": DESKTOP_UA,
-                "origin": "https://discord.com",
-                "referer": "https://discord.com/channels/@me",
-                "sec-ch-ua": '"Not)A;Brand";v="8", "Chromium";v="138"',
-                "sec-ch-ua-mobile": "?0",
-                "sec-ch-ua-platform": '"Windows"',
-                "sec-fetch-dest": "empty",
-                "sec-fetch-mode": "cors",
-                "sec-fetch-site": "same-origin",
-            }
-        )
+    """Quest REST headers built from the active coherent client identity.
+
+    Replaces the old hardcoded 1.0.9236 / build 539951 header set, which
+    contradicted the live client identity and could get the token revoked.
+    """
+    h = api.headers(token, profile="android" if android else None)
+    # This transport is aiohttp; let it choose codecs it can decompress.
+    h.pop("Accept-Encoding", None)
     return h
 
 
 async def refresh_build_number():
-    global _BUILD_NUMBER
     try:
-        timeout = aiohttp.ClientTimeout(total=10)
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.get(
-                "https://discord.com/app", headers={"User-Agent": DESKTOP_UA}
-            ) as resp:
-                if resp.status != 200:
-                    return
-                html = await resp.text()
-            scripts = re.findall(r"/assets/web\.([a-f0-9]+)\.js", html)
-            for script_hash in scripts[:5]:
-                url = f"https://discord.com/assets/web.{script_hash}.js"
-                async with session.get(url, headers={"User-Agent": DESKTOP_UA}) as resp:
-                    if resp.status != 200:
-                        continue
-                    js = await resp.text()
-                m = re.search(r"buildNumber[\"'\s:]+[\"'\s]*(\d{5,7})", js)
-                if m:
-                    _BUILD_NUMBER = int(m.group(1))
-                    return
+        from core import versions as _versions
+
+        _versions.resolve(force=True)
     except Exception:
         pass
 

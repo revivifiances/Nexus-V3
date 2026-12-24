@@ -365,7 +365,12 @@ class SessionProfiles(commands.Cog):
 
     
     def _ensure_http_spoofer(self, platform: str):
-        """Create/patch the HTTP spoofer only for spoofed platforms."""
+        """Create/patch the HTTP spoofer with the coherent desktop/selected identity.
+
+        Every platform, including the default desktop, is patched: the
+        library's stock selfbot headers are old Chrome random UAs that no
+        longer match the desktop identity or live build Discord expects.
+        """
         try:
             import os
             token = os.getenv("token") or os.getenv("DISCORD_TOKEN")
@@ -376,54 +381,32 @@ class SessionProfiles(commands.Cog):
                 self.manager.set_http_spoofer(self._http_spoofer)
             else:
                 self._http_spoofer.set_profile(platform)
-            if platform == "desktop":
-                self._http_spoofer.unpatch()
-            else:
-                self._http_spoofer.patch()
+            self._http_spoofer.patch()
         except Exception as e:
             print(f"[SessionProfiles] HTTP spoofer note: {e}")
 
     def _apply_spoof(self, platform: str):
-        """Enable spoofing for non-default platforms, native client for desktop."""
+        """Apply a coherent identity to both HTTP and gateway connections."""
         platform = (platform or "desktop").lower()
         try:
             gw_spoofer = gateway_spoofer.get_gateway_spoofer()
             gw_spoofer.set_platform(platform)
-            if platform == "desktop":
-                if getattr(gw_spoofer, "_patched", False):
-                    gw_spoofer.unpatch()
-                self._ensure_http_spoofer("desktop")
-                print("[SessionProfiles] Boot platform: desktop (native identify)")
-            else:
-                gw_spoofer.patch(self.bot)
-                self._ensure_http_spoofer(platform)
-                print(f"[SessionProfiles] Boot platform: {platform}")
+            gw_spoofer.patch(self.bot)
+            self._ensure_http_spoofer(platform)
+            print(f"[SessionProfiles] Applied platform: {platform}")
         except Exception as e:
             print(f"[SessionProfiles] Failed to apply spoof profile: {e}")
 
     def _init_http_spoofer(self):
-        """Initialize HTTP spoofer only when a spoofed platform was saved.
-
-        Fresh installs default to desktop and must use the library's native
-        identify/headers — forcing a fabricated desktop session at boot is
-        what made fresh clones close IDENTIFY with 4004.
-        """
+        """Initialize the HTTP spoofer for whatever platform booted."""
         saved = getattr(self.manager, "last_platform", "desktop")
-        if saved != "desktop":
-            self._ensure_http_spoofer(saved)
+        self._ensure_http_spoofer(saved)
 
     def _init_gateway_spoofer(self):
         """Initialize gateway spoofer for discord.py 1.7.3."""
         try:
             gw_spoofer = gateway_spoofer.get_gateway_spoofer()
             saved = getattr(self.manager, "last_platform", "desktop")
-            if saved == "desktop":
-                gw_spoofer.set_platform("desktop")
-                # ensure any leftover patch from a previous run is removed
-                if getattr(gw_spoofer, "_patched", False):
-                    gw_spoofer.unpatch()
-                print("[SessionProfiles] Boot platform: desktop (native identify)")
-                return
             gw_spoofer.set_platform(saved)
             gw_spoofer.patch(self.bot)
             print(f"[SessionProfiles] Boot platform: {saved}")
