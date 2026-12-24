@@ -281,22 +281,33 @@ def build_activity(state: dict, *, large_key: str = None, small_key: str = None)
     return activity
 
 
-def _effective_status_str() -> str:
+def _effective_status_str(bot=None) -> str:
     """Dot for raw op-3 pushes: platform override first, else global.
 
     Every direct ws push (RPC apply/keepalive, clear) must go through this,
     otherwise re-pushed presences clobber "!session activity <dot>" with
     the global session status.
+
+    Desktop/web are unmanaged: their dot belongs to the user's official
+    Discord client, so an activity update must re-send the session's
+    current dot instead of forcing the configured global/override one.
     """
     try:
-        from core.session_profiles import effective_status
+        from core.session_profiles import effective_status, status_is_managed
+        if not status_is_managed():
+            current = getattr(bot, "_own_session_status", None) if bot is not None else None
+            if current not in ("online", "idle", "dnd", "invisible"):
+                conn = getattr(bot, "_connection", None) if bot is not None else None
+                current = getattr(conn, "_nexus_own_status", None)
+            if current in ("online", "idle", "dnd", "invisible"):
+                return current
         return effective_status()
     except Exception:
         return str(store.section("session").get("status", "online"))
 
 
-def _session_status():
-    name = _effective_status_str()
+def _session_status(bot=None):
+    name = _effective_status_str(bot)
     return {
         "online": discord.Status.online,
         "idle": discord.Status.idle,
@@ -402,7 +413,7 @@ async def apply_presence(bot, state: dict = None, *, keepalive: bool = True):
     large_key, small_key = await resolve_image_keys(token, state)
 
     activity_dict = build_activity(state, large_key=large_key, small_key=small_key)
-    status_str = _effective_status_str()
+    status_str = _effective_status_str(bot)
     has_buttons = _has_buttons(activity_dict)
 
     for delay in (0, 0.45):
@@ -419,7 +430,7 @@ async def apply_presence(bot, state: dict = None, *, keepalive: bool = True):
                     state, large_key=large_key, small_key=small_key
                 )
                 await bot.change_presence(
-                    activity=activity_dpy, status=_session_status()
+                    activity=activity_dpy, status=_session_status(bot)
                 )
             except Exception:
                 pass
@@ -447,8 +458,8 @@ async def clear_presence(bot):
     from core import api
 
     stop_keepalive(bot)
-    status = _session_status()
-    status_str = _effective_status_str()
+    status = _session_status(bot)
+    status_str = _effective_status_str(bot)
 
     for delay in (0, 0.45, 1.0):
         if delay:

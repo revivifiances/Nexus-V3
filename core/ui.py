@@ -95,19 +95,30 @@ def config_menu(title: str, rows: list, footer: str = None) -> str:
 
 
 def _wrap_text(text: str, width: int) -> list:
-    """Word-wrap a menu value to the box width (no hyphenation)."""
+    """Word-wrap a menu value to the box width (hard-breaks huge words)."""
     words = str(text).split()
     if not words:
         return [""]
-    lines, current = [], words[0]
-    for word in words[1:]:
-        if len(current) + 1 + len(word) <= width:
+    lines, current = [], ""
+    for word in words:
+        while len(word) > width:
+            if current:
+                lines.append(current)
+                current = ""
+            lines.append(word[:width])
+            word = word[width:]
+        if not word:
+            continue
+        if not current:
+            current = word
+        elif len(current) + 1 + len(word) <= width:
             current += " " + word
         else:
             lines.append(current)
             current = word
-    lines.append(current)
-    return lines
+    if current:
+        lines.append(current)
+    return lines or [""]
 
 
 def define_menu(word: str, rows: list, footer: list = None,
@@ -143,6 +154,35 @@ def boxed_menu(title: str, rows: list, footer: list = None,
                color: str = None) -> str:
     """Generic boxed card menu (config_menu frame with wrapped values)."""
     return define_menu(title, rows, footer, color)
+
+
+def info_card(title: str, rows: list, color: str = None) -> str:
+    """Padded ANSI info card: label column aligned, values wrapped to fit.
+
+    rows: list of (label, value) tuples. Unlike define_menu, every line is
+    padded to the 36-column interior so the right border stays straight.
+    """
+    color = color or C
+    label_w = min(12, max((len(str(label)) for label, _ in rows), default=4))
+    label_w = max(label_w, 4)
+    value_w = max(12, 31 - label_w)
+    heading = f"  ✦ {str(title)[:30]} ✦"
+    heading = heading[:36].ljust(36)
+    lines = [
+        f"{color}╭{'─' * 36}╮{R}",
+        f"{color}│{R}{C}{heading}{R}{color}│{R}",
+        f"{color}├{'─' * 36}┤{R}",
+    ]
+    for label, value in rows:
+        label = str(label)[:label_w]
+        wrapped = _wrap_text(value, value_w)
+        for idx, chunk in enumerate(wrapped):
+            lab = f"{W}{label:<{label_w}}{R}" if idx == 0 else " " * label_w
+            lines.append(
+                f"{color}│{R} {C}›{R} {lab} {D}{chunk:<{value_w}}{R} {color}│{R}"
+            )
+    lines.append(f"{color}╰{'─' * 36}╯{R}")
+    return _ansi_block(*lines)
 
 
 def note(text: str, seconds: int = 5) -> tuple:
@@ -197,7 +237,29 @@ def help_menu_root(categories: dict, bot_name: str) -> str:
         )
         lines.append(f"{M}│{R}   {D}{p}{key}{R} {M}│{R}")
     lines.append(f"{M}├────────────────────────────────────┤{R}")
-    lines.append(f"{M}│{R} {D}{p}cmdinfo <name>  ·  prefix {p}{R}     {M}│{R}")
+    lines.append(f"{M}│{R} {D}{p}cmdinfo <name>  ·  {p}cmdsearch <query>{R} {M}│{R}")
+    lines.append(f"{M}│{R} {D}prefix {p}{R}                     {M}│{R}")
+    lines.append(f"{M}╰────────────────────────────────────╯{R}")
+    return _ansi_block(*lines)
+
+
+def help_menu_search(query: str, commands: list) -> str:
+    p = prefix()
+    lines = [
+        f"{M}╭────────────────────────────────────╮{R}",
+        f"{M}│{R} {C}◆ SEARCH{R} {D}{query[:24]}{R} {M}│{R}",
+        f"{M}├────────────────────────────────────┤{R}",
+    ]
+    if commands:
+        for cmd in commands:
+            desc = (cmd.help or cmd.description or "").split("\n")[0]
+            lines.append(f"{M}│{R} {W}{p}{cmd.name:<14}{R} {D}{desc[:44]}{R} {M}│{R}")
+            if cmd.aliases:
+                lines.append(f"{M}│{R} {D}  aliases: {', '.join(cmd.aliases)[:34]}{R} {M}│{R}")
+    else:
+        lines.append(f"{M}│{R} {D}no matching commands{R} {M}│{R}")
+    lines.append(f"{M}├────────────────────────────────────┤{R}")
+    lines.append(f"{M}│{R} {D}{p}cmdinfo <name> for full details{R} {M}│{R}")
     lines.append(f"{M}╰────────────────────────────────────╯{R}")
     return _ansi_block(*lines)
 

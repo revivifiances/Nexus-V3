@@ -13,6 +13,7 @@ from core.session_profiles import (
     list_status_overrides,
     normalize_status,
     set_status_override,
+    status_is_managed,
 )
 
 
@@ -28,6 +29,16 @@ class SessionProfiles(commands.Cog):
         self.bot = bot
         self.manager = SessionProfileManager()
         self._http_spoofer = None
+        # Desktop/web are the real Discord client sessions; drop any stale
+        # status override so the bot never pushes a dot onto them.
+        try:
+            for _unmanaged in ("desktop", "web"):
+                if _unmanaged in list_status_overrides():
+                    clear_status_override(_unmanaged)
+                    print(f"[SessionProfiles] cleared {_unmanaged} status override "
+                          f"(follows official Discord client)")
+        except Exception:
+            pass
         self._init_http_spoofer()
         self._init_gateway_spoofer()
         self._presence_task = None
@@ -81,6 +92,20 @@ class SessionProfiles(commands.Cog):
                 pass
             await _asyncio.sleep(20.0)
 
+    async def _ensure_status_baseline(self, platform: str, target: str, verbose: bool = False) -> bool:
+        """Deprecated no-op: never touch the account-level settings status.
+
+        Patching /users/@me/settings status used to force the whole account
+        (including the user's official desktop app) to `online` just so a
+        spoofed session could show its own dot. Each session now keeps its
+        own gateway presence status instead, so the official client's
+        idle/dnd is left alone.
+        """
+        if status_is_managed(platform) and verbose:
+            print(f"[SESSION] {platform} uses a session-only status ({target}); "
+                  f"account settings left untouched")
+        return False
+
     async def _assert_status(self, verbose: bool = False):
         """Push the effective status, preserving any live activities.
 
@@ -94,6 +119,11 @@ class SessionProfiles(commands.Cog):
         from core import rpc as _rpc
 
         platform = gateway_spoofer.get_gateway_spoofer().get_platform()
+        if not status_is_managed(platform):
+            if verbose:
+                print(f"[SESSION] status assert skipped: {platform} follows the "
+                      f"official Discord client")
+            return
         status = effective_status(platform)
         override = get_status_override(platform)
         ws = getattr(self.bot, "ws", None)
@@ -102,6 +132,14 @@ class SessionProfiles(commands.Cog):
                 print(f"[SESSION] status assert skipped: no live gateway socket "
                       f"(wanted {status} for {platform})")
             return
+        # The periodic loop should not re-send an op3 every 20s when this
+        # session already reports the wanted dot; drift events call the
+        # verbose path, which always pushes.
+        current = getattr(self, "_own_confirmed_status", None)
+        if not verbose and current == status:
+            return
+        # Never patch account settings here: the official client's status
+        # stays independent from this session's spoofed dot.
         pushed = False
         how = "nothing"
         error = None
@@ -193,6 +231,8 @@ class SessionProfiles(commands.Cog):
                 )
                 self.bot._nexus_custom_status = custom
             status = payload.get("status")
+            if status:
+                self.bot._own_session_status = str(status).lower()
             if status and status != getattr(self, "_own_seen_status", None):
                 self._own_seen_status = status
                 print(f"[PRESENCE] Discord reports own status -> {status} "
@@ -205,6 +245,8 @@ class SessionProfiles(commands.Cog):
                 try:
                     import time as _time
                     platform = gateway_spoofer.get_gateway_spoofer().get_platform()
+                    if not status_is_managed(platform):
+                        return
                     wanted = effective_status(platform)
                     now = _time.monotonic()
                     if (
@@ -247,7 +289,14 @@ class SessionProfiles(commands.Cog):
             # The re-assert loop can't be started from __init__ on modern
             # Python (no running loop yet) - start it here instead.
             self._ensure_presence_loop()
+            conn = getattr(self.bot, "_connection", None)
+            own_st = getattr(conn, "_nexus_own_status", None)
+            if own_st:
+                self.bot._own_session_status = str(own_st).lower()
+                self._own_seen_status = self.bot._own_session_status
             platform = gateway_spoofer.get_gateway_spoofer().get_platform()
+            if not status_is_managed(platform):
+                return
             forced = gateway_spoofer.get_gateway_spoofer()._force_online_platforms
             if get_status_override(platform) is not None or platform in forced:
                 await self._assert_status()
@@ -255,30 +304,127 @@ class SessionProfiles(commands.Cog):
         except Exception:
             pass
 
+    @commands.Cog.listener()
+    async def on_sessions_replace(self, sessions):
+        """Re-assert our session status when Discord reports it drifted.
+
+        Discord never sends PRESENCE_UPDATE for your own user; the own
+        session list arrives via SESSIONS_REPLACE instead. A manual status
+        change on another client patches the account baseline (idle/dnd),
+        which drags every session away from the spoofed override - catch
+        that here and re-sync instead of waiting out the 20s loop.
+        """
+        try:
+            if not isinstance(sessions, list):
+                return
+            platform = gateway_spoofer.get_gateway_spoofer().get_platform()
+            ws = getattr(self.bot, "ws", None)
+            own_session_id = getattr(ws, "session_id", None)
+            if own_session_id:
+                own = next(
+                    (
+                        item for item in sessions
+                        if isinstance(item, dict)
+                        and str(item.get("session_id")) == str(own_session_id)
+                    ),
+                    None,
+                )
+                if own is not None:
+                    seen = own.get("status")
+                    if seen:
+                        # Always remember our real current dot (used to keep
+                        # desktop/web status untouched during activity pushes).
+                        self.bot._own_session_status = str(seen).lower()
+                        self._own_seen_status = self.bot._own_session_status
+                        self._own_confirmed_status = self.bot._own_session_status
+            if not status_is_managed(platform):
+                # Desktop/web status belongs to the official Discord client;
+                # never chase or override manual changes made there.
+                return
+            if not own_session_id:
+                return
+            if own is None:
+                return
+            seen = own.get("status")
+            if not seen:
+                return
+            wanted = effective_status(platform)
+            if seen == wanted:
+                return
+            import time as _time
+            now = _time.monotonic()
+            if now - getattr(self, "_last_status_fix", 0.0) < 5.0:
+                return
+            self._last_status_fix = now
+            print(f"[SESSION] own session drift ({seen} != {wanted}) "
+                  f"platform={platform}, re-asserting")
+            import asyncio as _asyncio
+            _asyncio.create_task(self._reassert_soon(0.2))
+        except Exception:
+            pass
+
     
-    def _init_http_spoofer(self):
-        """Initialize HTTP spoofer if token is available."""
+    def _ensure_http_spoofer(self, platform: str):
+        """Create/patch the HTTP spoofer only for spoofed platforms."""
         try:
             import os
             token = os.getenv("token") or os.getenv("DISCORD_TOKEN")
-            if token:
-                # despise is restart-frozen: boot with saved platform (VR focus)
-                saved = getattr(self.manager, "last_platform", "desktop")
-                self._http_spoofer = device_spoofer.HeaderSpoofer(token=token, profile=saved)
-                self._http_spoofer.patch()
+            if not token:
+                return
+            if self._http_spoofer is None:
+                self._http_spoofer = device_spoofer.HeaderSpoofer(token=token, profile=platform)
                 self.manager.set_http_spoofer(self._http_spoofer)
+            else:
+                self._http_spoofer.set_profile(platform)
+            if platform == "desktop":
+                self._http_spoofer.unpatch()
+            else:
+                self._http_spoofer.patch()
         except Exception as e:
-            print(f"[SessionProfiles] Failed to initialize HTTP spoofer: {e}")
-    
+            print(f"[SessionProfiles] HTTP spoofer note: {e}")
+
+    def _apply_spoof(self, platform: str):
+        """Enable spoofing for non-default platforms, native client for desktop."""
+        platform = (platform or "desktop").lower()
+        try:
+            gw_spoofer = gateway_spoofer.get_gateway_spoofer()
+            gw_spoofer.set_platform(platform)
+            if platform == "desktop":
+                if getattr(gw_spoofer, "_patched", False):
+                    gw_spoofer.unpatch()
+                self._ensure_http_spoofer("desktop")
+                print("[SessionProfiles] Boot platform: desktop (native identify)")
+            else:
+                gw_spoofer.patch(self.bot)
+                self._ensure_http_spoofer(platform)
+                print(f"[SessionProfiles] Boot platform: {platform}")
+        except Exception as e:
+            print(f"[SessionProfiles] Failed to apply spoof profile: {e}")
+
+    def _init_http_spoofer(self):
+        """Initialize HTTP spoofer only when a spoofed platform was saved.
+
+        Fresh installs default to desktop and must use the library's native
+        identify/headers — forcing a fabricated desktop session at boot is
+        what made fresh clones close IDENTIFY with 4004.
+        """
+        saved = getattr(self.manager, "last_platform", "desktop")
+        if saved != "desktop":
+            self._ensure_http_spoofer(saved)
+
     def _init_gateway_spoofer(self):
         """Initialize gateway spoofer for discord.py 1.7.3."""
         try:
             gw_spoofer = gateway_spoofer.get_gateway_spoofer()
             saved = getattr(self.manager, "last_platform", "desktop")
-            try:
-                gw_spoofer.set_platform(saved)
-            except Exception:
-                pass
+            if saved == "desktop":
+                gw_spoofer.set_platform("desktop")
+                # ensure any leftover patch from a previous run is removed
+                if getattr(gw_spoofer, "_patched", False):
+                    gw_spoofer.unpatch()
+                print("[SessionProfiles] Boot platform: desktop (native identify)")
+                return
+            gw_spoofer.set_platform(saved)
             gw_spoofer.patch(self.bot)
             print(f"[SessionProfiles] Boot platform: {saved}")
         except Exception as e:
@@ -324,73 +470,91 @@ class SessionProfiles(commands.Cog):
         return lines
 
     @commands.group(name="session", aliases=["profiles"], invoke_without_command=True, description="Session profile menu, or switch platform")
-    async def session(self, ctx, platform: str = None):
+    async def session(self, ctx, platform: str = None, status: str = None):
         if not await self._require_access(ctx):
             return
         if platform:
-            await self._select(ctx, platform)
+            await self._select(ctx, platform, status)
             return
         profile = self.manager.get_profile(ctx.author.id)
         await ctx.send(ui.session_menu(profile["platform"], list(platform_names())))
 
-    async def _select(self, ctx, platform: str):
+    async def _select(self, ctx, platform: str, status: str = None):
         if not await self._require_access(ctx):
             return
+        norm = None
+        if status:
+            norm = normalize_status(status)
+            if not norm:
+                await ui.send(ctx, ui.err(
+                    f"unknown status: {status} · "
+                    f"use online|idle|dnd|invisible"))
+                return
         profile, error = self.manager.set_profile(ctx.author.id, platform)
         if error:
             await ui.send(ctx, ui.err(f"{error}\navailable: {', '.join(platform_names())}"))
             return
         print(f"[SESSION] User {ctx.author.id} selected {profile['platform'].upper()}")
         
-        # Apply HTTP spoofer profile change
-        if self._http_spoofer:
-            try:
-                self._http_spoofer.set_profile(platform.lower())
-                print(f"[SESSION] Applied HTTP profile: {platform}")
-            except Exception as e:
-                print(f"[SESSION] Failed to apply HTTP profile: {e}")
-        
-        # Apply gateway spoofer profile change
-        try:
-            gateway_spoofer.set_gateway_platform(platform.lower())
-            print(f"[SESSION] Applied Gateway profile: {platform}")
-        except Exception as e:
-            print(f"[SESSION] Failed to apply Gateway profile: {e}")
+        # Apply HTTP + gateway spoof profile change (desktop = native client).
+        self._apply_spoof(platform.lower())
+        print(f"[SESSION] Applied session profile: {platform}")
+
+        # Optional status on the same command: `!session vr online` — the
+        # override belongs to this spoofed session only. The account
+        # settings (and the official client's dot) are never touched.
+        status_line = None
+        plat = platform.lower()
+        if norm:
+            if status_is_managed(plat):
+                set_status_override(plat, norm)
+                status_line = f"status · {norm} (this session only)"
+            else:
+                status_line = (f"status · ignored for {plat} "
+                               f"(follows your official client)")
         
         # Note about reconnection for gateway
         reconnect_note = f"switching session to {profile['platform']}..."
-        await ui.send(ctx, ui.panel("session profile changed", self._profile_lines(profile) + [reconnect_note]), 12)
+        lines = self._profile_lines(profile)
+        if status_line:
+            lines.append(status_line)
+        await ui.send(ctx, ui.panel("session profile changed", lines + [reconnect_note]), 12)
         print(f"[SESSION] Switching to fresh IDENTIFY as {profile['platform']}")
-        if not await self._fresh_identify():
+        ok_identify = await self._fresh_identify()
+        if norm and status_is_managed(plat) and ok_identify:
+            import asyncio as _asyncio
+            _asyncio.create_task(self._reassert_soon(2.0))
+            _asyncio.create_task(self._reassert_soon(6.0))
+        if not ok_identify:
             await ui.send(ctx, ui.err("not connected - profile applies on next connect"), 8)
 
-    @session.command(name="desktop", aliases=["pc"], description="Switch session to desktop")
-    async def desktop(self, ctx):
-        await self._select(ctx, "desktop")
+    @session.command(name="desktop", aliases=["pc"], description="Switch session to desktop [status]")
+    async def desktop(self, ctx, status: str = None):
+        await self._select(ctx, "desktop", status)
 
-    @session.command(name="web", description="Switch session to web")
-    async def web(self, ctx):
-        await self._select(ctx, "web")
+    @session.command(name="web", description="Switch session to web [status]")
+    async def web(self, ctx, status: str = None):
+        await self._select(ctx, "web", status)
 
-    @session.command(name="ios", description="Switch session to iOS")
-    async def ios(self, ctx):
-        await self._select(ctx, "ios")
+    @session.command(name="ios", description="Switch session to iOS [status]")
+    async def ios(self, ctx, status: str = None):
+        await self._select(ctx, "ios", status)
 
-    @session.command(name="android", description="Switch session to Android")
-    async def android(self, ctx):
-        await self._select(ctx, "android")
+    @session.command(name="android", description="Switch session to Android [status]")
+    async def android(self, ctx, status: str = None):
+        await self._select(ctx, "android", status)
 
-    @session.command(name="xbox", description="Switch session to Xbox")
-    async def xbox(self, ctx):
-        await self._select(ctx, "xbox")
+    @session.command(name="xbox", description="Switch session to Xbox [status]")
+    async def xbox(self, ctx, status: str = None):
+        await self._select(ctx, "xbox", status)
 
-    @session.command(name="playstation", description="Switch session to PlayStation")
-    async def playstation(self, ctx):
-        await self._select(ctx, "playstation")
+    @session.command(name="playstation", description="Switch session to PlayStation [status]")
+    async def playstation(self, ctx, status: str = None):
+        await self._select(ctx, "playstation", status)
 
-    @session.command(name="vr", description="Switch session to VR")
-    async def vr(self, ctx):
-        await self._select(ctx, "vr")
+    @session.command(name="vr", description="Switch session to VR [status]")
+    async def vr(self, ctx, status: str = None):
+        await self._select(ctx, "vr", status)
 
     async def _sync_settings_status(self, status: str):
         """Persist the dot at account level so other sessions follow it.
@@ -419,6 +583,16 @@ class SessionProfiles(commands.Cog):
         if not await self._require_access(ctx):
             return
         platform = gateway_spoofer.get_gateway_spoofer().get_platform()
+        if not status_is_managed(platform):
+            await ui.send(
+                ctx,
+                ui.err(
+                    f"{platform} status follows your official Discord client "
+                    f"and is not overridden. Switch to a spoofed platform "
+                    f"(e.g. {ui.prefix()}session vr) to set one."
+                ),
+            )
+            return
         if not status:
             current = effective_status(platform)
             override = get_status_override(platform)
@@ -521,21 +695,7 @@ class SessionProfiles(commands.Cog):
         self.manager.reset_profile(ctx.author.id)
         print(f"[SESSION] User {ctx.author.id} reset session")
         
-        # Reset HTTP spoofer
-        if self._http_spoofer:
-            try:
-                self._http_spoofer.set_profile('desktop')
-                print(f"[SESSION] Reset HTTP profile to desktop")
-            except Exception as e:
-                print(f"[SESSION] Failed to reset HTTP profile: {e}")
-        
-        # Reset gateway spoofer
-        try:
-            gateway_spoofer.set_gateway_platform('desktop')
-            print(f"[SESSION] Reset Gateway profile to desktop")
-        except Exception as e:
-            print(f"[SESSION] Failed to reset Gateway profile: {e}")
-        
+        self._apply_spoof("desktop")
         await ui.send(ctx, ui.ok("session profile reset to Desktop"), 8)
     
     async def _fresh_identify(self) -> bool:
@@ -580,15 +740,7 @@ class SessionProfiles(commands.Cog):
         self.manager.last_platform = "desktop"
         self.manager._save()
         print(f"[SESSION] User {ctx.author.id} cleared {count} stored profile(s)")
-        if self._http_spoofer:
-            try:
-                self._http_spoofer.set_profile("desktop")
-            except Exception as e:
-                print(f"[SESSION] Clear HTTP note: {e}")
-        try:
-            gateway_spoofer.set_gateway_platform("desktop")
-        except Exception as e:
-            print(f"[SESSION] Clear gateway note: {e}")
+        self._apply_spoof("desktop")
         await ui.send(ctx, ui.ok(f"cleared {count} spoofed session(s), switching clean..."), 5)
         await self._fresh_identify()
 

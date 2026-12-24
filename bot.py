@@ -53,10 +53,10 @@ _GW_4004_HINT = (
     "[!] Gateway closed with 4004 (authentication failed).\n"
     "    Discord did not accept this token for IDENTIFY. Two things cause it:\n"
     "      1. the token was revoked/reset (it can answer REST once before dying), or\n"
-    "      2. the client identity it connected with does not match the account's\n"
-    "         real sessions, so Discord invalidates the session.\n"
+    "      2. a saved spoofed session profile (VR/iOS/etc.) does not match the token.\n"
     "    Log in again, copy the fresh token into .env, and start the bot with the\n"
-    "    same platform profile the token was created from (`!session` -> desktop)."
+    "    native desktop identity: delete data/session_profiles.json or run\n"
+    "    `!session desktop` (or `!session clear`) and restart."
 )
 
 # Activities arrive as gateway presence events.  Without this intent the RPC
@@ -123,7 +123,7 @@ async def on_ready():
                     # else the global session status.
                     try:
                         from core import rpc as _rpc
-                        _dot = _rpc._effective_status_str()
+                        _dot = _rpc._effective_status_str(bot)
                     except Exception:
                         _dot = store.section("session").get("status", "online")
                     await _api.push_presence(bot.ws, acts, _dot)

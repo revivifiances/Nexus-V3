@@ -88,6 +88,15 @@ def _quest_cfg() -> dict:
     }
 
 
+def _quest_presence_status(bot) -> str:
+    """Effective session dot for quest play-presence pushes/clears."""
+    try:
+        from core import rpc as rpc_core
+        return rpc_core._effective_status_str(bot)
+    except Exception:
+        return "online"
+
+
 def quest_menu(cfg: dict, runner=None, feed=None) -> str:
     """Status card for !quest (house boxed-menu style)."""
     if runner is not None and runner.running:
@@ -121,6 +130,78 @@ def quest_menu(cfg: dict, runner=None, feed=None) -> str:
         "quest status · refresh menu",
     ]
     return ui.boxed_menu("quest", rows, footer, color=ui.C)
+
+
+TTS_VOICES = (
+    "Brian", "Amy", "Emma", "Joanna", "Matthew", "Russell",
+    "Nicole", "Salli", "Joey", "Kimberly", "Kendra", "Justin",
+)
+_TTS_VOICE_MAP = {name.lower(): name for name in TTS_VOICES}
+
+
+def _parse_tts_args(text: str) -> tuple:
+    """'[voice] text' -> (voice, text); unknown leading word stays in text."""
+    raw = (text or "").strip()
+    if not raw:
+        return "Brian", ""
+    head, _, tail = raw.partition(" ")
+    voice = _TTS_VOICE_MAP.get(head.lower())
+    if voice and tail.strip():
+        return voice, tail.strip()
+    return "Brian", raw
+
+
+async def _fetch_tts(text: str, voice: str = "Brian") -> bytes:
+    """Fetch MP3 speech bytes; StreamElements first, Google TTS fallback."""
+    headers = {"User-Agent": "Mozilla/5.0"}
+    params = {"voice": voice, "text": text}
+    urls = [
+        ("https://api.streamelements.com/kappa/v2/speech", params),
+        ("https://translate.google.com/translate_tts",
+         {"ie": "UTF-8", "q": text[:200], "tl": "en", "client": "tw-ob"}),
+    ]
+    timeout = aiohttp.ClientTimeout(total=20)
+    async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
+        for url, query in urls:
+            try:
+                async with session.get(url, params=query) as resp:
+                    if resp.status == 200:
+                        data = await resp.read()
+                        if data:
+                            return data
+            except Exception:
+                continue
+    return b""
+
+
+def _query_pattern(query: str):
+    """Word-boundary, case-insensitive search pattern.
+
+    'hi' matches 'hi' / 'hi!' but not 'this', 'shii' or 'nothing'.
+    """
+    words = [re.escape(part) for part in (query or "").strip().split()]
+    if not words:
+        return re.compile(r"(?!x)x")
+    body = r"\s+".join(words)
+    first = query.strip()[0]
+    last = query.strip()[-1]
+    left = r"(?<!\w)" if (first.isalnum() or first == "_") else ""
+    right = r"(?!\w)" if (last.isalnum() or last == "_") else ""
+    return re.compile(f"{left}{body}{right}", re.IGNORECASE)
+
+
+def _snippet(content: str, pattern, width: int = 90) -> str:
+    """Trim surrounding text around the first match so the hit is obvious."""
+    text = (content or "").replace("\n", " ")
+    match = pattern.search(text)
+    if not match:
+        return text[:width]
+    start = max(0, match.start() - width // 3)
+    end = min(len(text), start + width)
+    snippet = text[start:end]
+    prefix = "…" if start > 0 else ""
+    suffix = "…" if end < len(text) else ""
+    return f"{prefix}{snippet}{suffix}"
 
 
 class Utilities(commands.Cog):
@@ -229,10 +310,62 @@ class Utilities(commands.Cog):
                     pass
         await ui.send(ctx, ui.ok(f"closed {n} dms"))
 
-    @commands.command(name="readall", description="Mark everything as read")
+    @commands.command(name="readall", description="Mark every DM, group and guild channel as read")
     async def readall(self, ctx):
-        status, _ = await api.request("POST", "/ack", self.bot.http.token, data="{}")
-        await ui.send(ctx, ui.ok("marked read") if status == 200 else ui.err("failed"))
+        channels = list(self.bot.private_channels)
+        seen = {getattr(ch, "id", None) for ch in channels}
+        # discord.py 1.8.3 has no discord.NewsChannel (announcement channels
+        # arrive as TextChannel); build the type tuple from what exists.
+        text_types = tuple(
+            kind for kind in (
+                getattr(discord, "TextChannel", None),
+                getattr(discord, "NewsChannel", None),
+                getattr(discord, "Thread", None),
+            ) if kind is not None
+        )
+        for guild in getattr(self.bot, "guilds", []) or []:
+            for ch in getattr(guild, "channels", []) or []:
+                if getattr(ch, "id", None) in seen:
+                    continue
+                if text_types and isinstance(ch, text_types):
+                    channels.append(ch)
+                    seen.add(ch.id)
+
+        token = self.bot.http.token
+        acked = failed = skipped = 0
+        for ch in channels:
+            last_id = getattr(ch, "last_message_id", None)
+            if not last_id:
+                if not hasattr(ch, "history"):
+                    skipped += 1
+                    continue
+                try:
+                    async for m in ch.history(limit=1):
+                        last_id = m.id
+                        break
+                except Exception:
+                    skipped += 1
+                    continue
+            if not last_id:
+                skipped += 1
+                continue
+            status, _ = await api.request(
+                "POST", f"/channels/{ch.id}/messages/{last_id}/ack", token,
+                data=json.dumps({"token": None, "last_viewed": 0}),
+            )
+            if status in (200, 201, 204):
+                acked += 1
+            else:
+                failed += 1
+            await asyncio.sleep(0.15)
+
+        if acked == 0 and failed:
+            await ui.send(ctx, ui.err(f"failed to mark read ({failed} channels)"))
+            return
+        tail = f" · {failed} failed" if failed else ""
+        if skipped:
+            tail += f" · {skipped} empty"
+        await ui.send(ctx, ui.ok(f"marked {acked} channels read{tail}"))
 
     @commands.command(name="purge")
     async def purge(self, ctx, *args):
@@ -427,16 +560,29 @@ class Utilities(commands.Cog):
 
     # Nitro gift sniper (`!gift` / `!nitro` / `!ns`) moved to cogs/sniper.py.
 
-    @commands.command(name="tts", description="Text to speech audio")
-    async def tts(self, ctx, *, text: str):
-        url = f"https://api.streamelements.com/kappa/v2/speech?voice=Brian&text={aiohttp.helpers.quote(text[:200])}"
-        async with aiohttp.ClientSession() as session:
-            async with session.get(url) as resp:
-                if resp.status != 200:
-                    await ui.send(ctx, ui.err("tts failed"))
-                    return
-                data = await resp.read()
-        await ctx.send(file=discord.File(fp=io.BytesIO(data), filename="tts.mp3"))
+    @commands.command(name="tts", description="Text to speech audio (!tts [voice] <text>)")
+    async def tts(self, ctx, *, text: str = ""):
+        text = (text or "").strip()
+        if not text:
+            await ui.send(ctx, ui.err("tts [voice] <text> · voices: " + ", ".join(TTS_VOICES)))
+            return
+        voice, body = _parse_tts_args(text)
+        if not body:
+            await ui.send(ctx, ui.err("tts [voice] <text>"))
+            return
+        data = await _fetch_tts(body[:300], voice)
+        if not data:
+            await ui.send(ctx, ui.err("tts failed · try again"))
+            return
+        try:
+            await ctx.send(file=discord.File(fp=io.BytesIO(data), filename="tts.mp3"))
+        except Exception as exc:
+            await ui.send(ctx, ui.err(f"tts send failed: {str(exc)[:80]}"))
+            return
+        try:
+            await ctx.message.delete()
+        except Exception:
+            pass
 
     # --- quests --------------------------------------------------------
     # Claiming is opt-in (`quest claim on`) because Discord gates the reward
@@ -463,7 +609,8 @@ class Utilities(commands.Cog):
         cfg = _quest_cfg()
         runner = quests.QuestRunner(
             self.bot.http.token, ws=self.bot.ws,
-            speed=cfg["speed"], claim=cfg["claim"])
+            speed=cfg["speed"], claim=cfg["claim"],
+            presence_status=_quest_presence_status(self.bot))
         runner.status_channel = ctx.channel
         self._quest_runner = runner
         await runner.start()
@@ -558,7 +705,8 @@ class Utilities(commands.Cog):
         cfg = _quest_cfg()
         runner = quests.QuestRunner(
             self.bot.http.token, ws=self.bot.ws,
-            speed=cfg["speed"], claim=cfg["claim"])
+            speed=cfg["speed"], claim=cfg["claim"],
+            presence_status=_quest_presence_status(self.bot))
         runner.status_channel = ctx.channel
         ok, msg = await runner.run_one(quest_id)
         if runner._status_msg is None:
@@ -754,18 +902,27 @@ class Utilities(commands.Cog):
 
     @commands.command(name="textminer", aliases=["searchmsgs", "search"], description="Search channel history for text")
     async def textminer(self, ctx, *, query: str):
+        query = (query or "").strip()
+        if not query:
+            await ui.send(ctx, ui.err("textminer <text>"))
+            return
         if not hasattr(ctx.channel, "history"):
             await ui.send(ctx, ui.err("not a text channel"))
             return
+        pattern = _query_pattern(query)
         results = []
-        async for msg in ctx.channel.history(limit=1000):
-            if query.lower() in msg.content.lower():
-                results.append((msg.author.name, msg.content[:80]))
+        async for msg in ctx.channel.history(limit=3000):
+            if msg.id == getattr(ctx.message, "id", None):
+                continue
+            content = msg.content or ""
+            if content and pattern.search(content):
+                results.append((msg.author.name, content))
         if not results:
-            await ui.send(ctx, ui.note(f"no messages found with '{query}'"))
+            await ui.send(ctx, ui.note(f"no messages found matching '{query}'"))
             return
-        lines = [f"{author}: {content}" for author, content in results[:15]]
-        await ui.send(ctx, ui.panel(f"found {len(results)}", lines), 12)
+        lines = [f"{author}: {_snippet(content, pattern)}"
+                 for author, content in results[:15]]
+        await ui.send(ctx, ui.panel(f"found {len(results)} matching '{query}'", lines), 15)
 
     @commands.command(name="inviteinfo", aliases=["inv", "invite"], description="Show invite details")
     async def inviteinfo(self, ctx, code: str):

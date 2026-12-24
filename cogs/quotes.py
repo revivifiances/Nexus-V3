@@ -131,6 +131,47 @@ def _harvest_global_names(obj) -> None:
 _GLOBAL_NAME_CACHE: dict[int, tuple] = {}
 
 
+async def _resolve_identity(author, token: str = "") -> tuple[str, str]:
+    """Return (display_name, username) for a quote attribution.
+
+    discord.py 1.8.3 has no User.global_name, and Member.display_name is the
+    per-guild nickname — not the account display name. Prefer the passive
+    gateway cache, then refresh from the profile endpoint so the card always
+    matches what Discord shows today.
+    """
+    uid = getattr(author, "id", None)
+    username = getattr(author, "name", None) or "unknown"
+    display = username
+
+    cached = _GLOBAL_NAME_CACHE.get(uid) if uid is not None else None
+    if cached:
+        if cached[0]:
+            display = cached[0]
+        if cached[1]:
+            username = cached[1]
+
+    if token and uid is not None:
+        try:
+            from core import api
+
+            status, profile = await api.request(
+                "GET", f"/users/{uid}/profile", token
+            )
+            user = (profile or {}).get("user") if status == 200 else None
+            if isinstance(user, dict):
+                if user.get("global_name"):
+                    display = str(user["global_name"])
+                elif user.get("username"):
+                    display = str(user["username"])
+                if user.get("username"):
+                    username = str(user["username"])
+                _GLOBAL_NAME_CACHE[uid] = (display, username)
+        except Exception:
+            pass
+
+    return (display or username, username or display)
+
+
 def _has_emoji(text: str) -> bool:
     emoji_pattern = re.compile(
         "["
@@ -358,23 +399,12 @@ class Quotes(commands.Cog):
         if len(body) > 600:
             body = body[:597] + "\u2026"
 
-        # Top line = GLOBAL display name (not the server nickname),
-        # bottom line = actual username. Harvested passively from live
-        # gateway payloads (see on_socket_response) — no extra request.
-        name = getattr(author, "display_name", getattr(author, "name", "unknown"))
-        handle = getattr(author, "name", name)
-        try:
-            cached = _GLOBAL_NAME_CACHE.get(getattr(author, "id", None))
-            if cached:
-                if cached[0]:
-                    name = cached[0]
-                if cached[1]:
-                    handle = cached[1]
-        except Exception:
-            pass
+        # Top line = global display name, bottom line = actual username.
+        token = getattr(getattr(self.bot, "http", None), "token", "") or ""
+        name, handle = await _resolve_identity(author, token)
 
-        # Calculate exactly who quoted the message
-        quoter_name = getattr(ctx.author, "display_name", ctx.author.name)
+        # Calculate exactly who quoted the message (display name too).
+        quoter_name, _ = await _resolve_identity(ctx.author, token)
         watermark = f"Quoted by {quoter_name}"
         
         if not await self._render_and_send(ctx, author, name, body, watermark, handle):

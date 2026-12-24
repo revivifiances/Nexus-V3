@@ -185,7 +185,7 @@ async def apply(bot, data: dict = None, *, keepalive: bool = True):
             rpc.build_activity(working, large_key=large_key, small_key=small_key)
         )
 
-    status = rpc._effective_status_str()
+    status = rpc._effective_status_str(bot)
     for delay in (0, 0.45):
         if delay:
             await asyncio.sleep(delay)
@@ -212,8 +212,8 @@ async def stop(bot):
         save_data(data)
     except Exception:
         pass
-    status = rpc._session_status()
-    status_str = rpc._effective_status_str()
+    status = rpc._session_status(bot)
+    status_str = rpc._effective_status_str(bot)
     for delay in (0, 0.45, 1.0):
         if delay:
             await asyncio.sleep(delay)

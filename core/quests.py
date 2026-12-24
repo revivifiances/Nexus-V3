@@ -119,7 +119,8 @@ def quest_headers(token: str, android: bool = False) -> dict:
 async def refresh_build_number():
     global _BUILD_NUMBER
     try:
-        async with aiohttp.ClientSession() as session:
+        timeout = aiohttp.ClientTimeout(total=10)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
             async with session.get(
                 "https://discord.com/app", headers={"User-Agent": DESKTOP_UA}
             ) as resp:
@@ -153,6 +154,7 @@ async def quest_request(
     headers = quest_headers(token, android=android)
     if extra_headers:
         headers.update(extra_headers)
+    kwargs.setdefault("timeout", aiohttp.ClientTimeout(total=30))
     async with aiohttp.ClientSession() as session:
         async with session.request(method, url, headers=headers, **kwargs) as resp:
             text = await resp.text()
@@ -243,9 +245,14 @@ async def fetch_quest_feed(token: str):
     status, body = await quest_request("GET", "/quests/@me", token)
     if status != 200:
         return None, body
-    quests = body.get("quests") or []
     if isinstance(body, list):
-        quests = body
+        # Older API shape: bare list with no metadata envelope.
+        return body, {}
+    if not isinstance(body, dict):
+        return None, {"message": f"unexpected quest feed response ({status})"}
+    quests = body.get("quests") or []
+    if not isinstance(quests, list):
+        return None, {"message": "unexpected quest feed shape"}
     return quests, body
 
 
@@ -329,6 +336,14 @@ UNPLAYABLE = (
 
 SPEED_MIN, SPEED_MAX = 0.25, 5.0
 
+# Discord rejects video-progress timestamps too far ahead of the real time
+# elapsed since enrollment (~+26s accepted, +27s → HTTP 400, measured live).
+# The old code scaled this lead by the speed multiplier, so speed=5 sent
+# +35s one second after enrolling and every tick was rejected. Cap the lead
+# to a safe margin; higher speed still ticks more often and advances more
+# per tick while the account is already past the enrollment lead.
+VIDEO_MAX_LEAD = 20.0
+
 
 def clamp_speed(speed) -> float:
     try:
@@ -385,11 +400,16 @@ class QuestRunner:
     # channel; stay well under it).
     STATUS_THROTTLE = 3.0
 
-    def __init__(self, token: str, ws=None, speed: float = 1.0, claim: bool = False):
+    def __init__(self, token: str, ws=None, speed: float = 1.0, claim: bool = False,
+                 presence_status: str = "online"):
         self.token = token
         self.ws = ws
         self.speed = clamp_speed(speed)
         self.claim = bool(claim)
+        # Dot re-sent with spoofed play presences and clears; callers pass the
+        # session's effective status so quest leftovers don't force "online".
+        self.presence_status = presence_status if presence_status in (
+            "online", "idle", "dnd", "invisible") else "online"
         self.running = False
         self._task = None
         self.status_channel = None
@@ -449,7 +469,7 @@ class QuestRunner:
     async def _clear_presence(self):
         if self.ws and self._spoofing_app:
             try:
-                await api.clear_presence_ws(self.ws)
+                await api.clear_presence_ws(self.ws, self.presence_status)
             except Exception:
                 pass
             self._spoofing_app = None
@@ -468,7 +488,7 @@ class QuestRunner:
             "application_id": str(app_id),
         }
         try:
-            await api.push_presence(self.ws, [activity])
+            await api.push_presence(self.ws, [activity], self.presence_status)
             self._spoofing_app = app_id
         except Exception:
             pass
@@ -476,9 +496,18 @@ class QuestRunner:
     async def _loop(self):
         try:
             while self.running:
-                feed, meta = await fetch_quest_feed(self.token)
+                try:
+                    feed, meta = await fetch_quest_feed(self.token)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    await self.status(f"fetch failed · {type(exc).__name__}: {exc}")
+                    await asyncio.sleep(30)
+                    continue
+                if not isinstance(meta, dict):
+                    meta = {}
                 if feed is None:
-                    msg = (meta or {}).get("message") or "could not fetch quests"
+                    msg = meta.get("message") or "could not fetch quests"
                     await self.status(f"fetch failed · {msg}")
                     await asyncio.sleep(60)
                     continue
@@ -510,7 +539,14 @@ class QuestRunner:
                     await asyncio.sleep(60)
                     continue
 
-                await self._do_quest(quest)
+                try:
+                    await self._do_quest(quest)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    await self.status(
+                        f"{quest_name(quest)} · error · {type(exc).__name__}: {exc}"
+                    )
                 await asyncio.sleep(15)
         except asyncio.CancelledError:
             pass
@@ -528,9 +564,20 @@ class QuestRunner:
             return False, f"quest {quest_id} not in feed"
         if is_completed(quest):
             if not is_claimed(quest):
-                return await self._claim(quest)
+                previous, self.running = self.running, True
+                try:
+                    return await self._claim(quest)
+                finally:
+                    self.running = previous
             return False, "already completed and claimed"
-        return await self._do_quest(quest)
+        # Both progress loops gate on `self.running`; a one-off `quest do`
+        # never went through start(), so without this the loops exited
+        # immediately and the quest never advanced.
+        previous, self.running = self.running, True
+        try:
+            return await self._do_quest(quest)
+        finally:
+            self.running = previous
 
     async def _claim(self, quest: dict, retries: int = 3):
         name = quest_name(quest)
@@ -634,11 +681,13 @@ class QuestRunner:
 
         while self.running and done < target:
             step, interval, max_future = pacing(self.speed)
-            max_allowed = int(
-                (datetime.now(timezone.utc) - enrolled_at).total_seconds()
-            ) + max_future
-            if max_allowed - done >= step:
-                ts = min(target, done + step)
+            max_future = min(max_future, VIDEO_MAX_LEAD)
+            elapsed = (
+                datetime.now(timezone.utc) - enrolled_at
+            ).total_seconds()
+            allowed = elapsed + max_future
+            ts = min(target, done + step, allowed)
+            if ts - done >= 1.0:
                 status, body = await video_progress(
                     self.token, qid, min(target, ts + 0.5), android=android
                 )
@@ -661,11 +710,6 @@ class QuestRunner:
                 break
             await asyncio.sleep(interval)
 
-        if self.running and done < target:
-            status, body = await video_progress(
-                self.token, qid, target, android=android)
-            if status == 200 and isinstance(body, dict):
-                quest["user_status"] = body
         return is_completed(quest) or progress_value(quest, task_name) >= target
 
     async def _heartbeat_loop(self, quest: dict, task_name: str, target: int,

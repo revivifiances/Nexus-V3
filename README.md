@@ -22,12 +22,10 @@ sniping, hosted-account supervision, a standalone profile tracker, and more.
   pip install -r requirements.txt
   ```
 
-`requirements.txt` pins `discord.py==1.7.3`. The code is written to tolerate
-both that release and newer forks (for example via the avatar helper in
-`core/ui.py`); the local `venv/` uses a 1.8.3-labelled build on Python 3.14.
-If you install on a very new Python version and `discord.py==1.7.3` will not
-build, use a compatible `discord.py` 1.x fork/build instead — the bot needs
-the `discord.ext.commands` 1.x API.
+`requirements.txt` installs `shadowcordv2>=1.8.3`, the selfbot-patched
+discord.py 1.x fork this project is built on (it provides `self_bot=True` and
+the selfbot gateway helpers). Do not install upstream `discord.py` instead —
+the bot needs the fork's `discord.ext.commands` 1.x API plus selfbot support.
 
 ## Setup
 

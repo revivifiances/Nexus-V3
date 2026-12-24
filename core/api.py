@@ -272,12 +272,11 @@ async def clear_custom_status(token: str):
 async def set_status(token: str, status: str):
     """Persist the account-level dot (Settings API), returns (ok, code, body).
 
-    A gateway op3 push alone can lose to a second session on the same
-    account (the official client re-applying a stored idle): Discord
-    resolves across sessions with the more-away one winning, so idle
-    beats online/dnd while offline still wins. Patching settings.status
-    is what every session - official client included - applies, which
-    makes the choice authoritative instead of fighting it.
+    This setting is the baseline Discord applies to *every* session on
+    the account. When it is `idle`/`dnd`/`invisible`, per-session gateway
+    presence pushes (op3 / IDENTIFY) are ignored and all sessions show
+    that status. To give spoofed sessions independent statuses, keep the
+    baseline on `online` and push the chosen status from that session.
     """
     code, body = await request(
         "PATCH",

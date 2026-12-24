@@ -129,7 +129,15 @@ class Widgets(commands.Cog):
         if sub in ("show", "display", "render", "post"):
             author_name = getattr(ctx.author, "display_name", None) or getattr(ctx.author, "name", "Widget")
             embed = self._create_widget_embed(author_name)
-            await ctx.send(embed=embed)
+            try:
+                await ctx.send(embed=embed)
+            except discord.HTTPException as exc:
+                # A state with every text field blank serializes to an empty
+                # embed -> Discord 50006 "Cannot send an empty message".
+                if getattr(exc, "code", None) == 50006:
+                    await ctx.send(self._state.get("title") or "widget")
+                else:
+                    raise
             try:
                 await ctx.message.delete()
             except Exception:
@@ -260,9 +268,18 @@ class Widgets(commands.Cog):
         embed.add_field(name="Channels", value=str(len(guild.channels)), inline=True)
         embed.add_field(name="Roles", value=str(len(guild.roles)), inline=True)
         
-        embed.add_field(name="Owner", value=str(guild.owner), inline=True)
-        embed.add_field(name="Created", value=guild.created_at.strftime("%Y-%m-%d"), inline=True)
-        embed.add_field(name="Region", value=str(guild.region) if hasattr(guild, 'region') else "N/A", inline=True)
+        owner = getattr(guild, "owner", None)
+        owner_name = getattr(owner, "display_name", None) or (
+            str(owner) if owner is not None else "N/A"
+        )
+        embed.add_field(name="Owner", value=owner_name or "N/A", inline=True)
+        created = getattr(guild, "created_at", None)
+        embed.add_field(name="Created", value=created.strftime("%Y-%m-%d") if created else "N/A", inline=True)
+        # discord.py 1.8.3 dropped voice regions; guild.region is None and
+        # str(None) raised TypeError in Embed.__str__.
+        region = getattr(guild, "region", None)
+        region_text = region if isinstance(region, str) and region else "N/A"
+        embed.add_field(name="Region", value=region_text, inline=True)
         
         embed.set_thumbnail(url=guild.icon.url if guild.icon else None)
         embed.set_footer(text=f"Server ID: {guild.id}")

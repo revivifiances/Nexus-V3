@@ -34,7 +34,9 @@ FETCH_TIMEOUT = 8
 SCAN_BUDGET = 20     # hard cap for the asset-chunk scan
 SCAN_WORKERS = 24
 
-FALLBACK_BUILD = 693686
+# Updated offline fallbacks (live values checked 2026-12). Real values are
+# still fetched + cached for a day; this only covers a fully offline boot.
+FALLBACK_BUILD = 700817
 FALLBACK_CHROME = "160"
 
 _UA = (

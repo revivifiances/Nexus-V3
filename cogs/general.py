@@ -1,4 +1,5 @@
 import asyncio
+import io
 import platform
 import time
 from datetime import datetime
@@ -140,6 +141,84 @@ class General(commands.Cog):
 
     async def _category_shortcut(self, ctx, cat: str, page: int = 1):
         await self._send_category_menu(ctx, cat, page)
+
+    @staticmethod
+    def _search_commands(commands_iter, query: str, limit: int = 12):
+        import re
+
+        q = (query or "").strip().lower()
+        if not q:
+            return []
+        words = [w for w in re.split(r"\s+", q) if w]
+        if not words:
+            return []
+
+        def token_hit(tokens, word):
+            # whole token or clean prefix/suffix, so "gif" hits "togif"
+            # and "imagetogif" but never "gift" (one-letter tail).
+            for tok in tokens:
+                if tok == word:
+                    return True
+                if tok.endswith(word) and len(tok) - len(word) >= 2:
+                    return True
+                if tok.startswith(word) and len(tok) - len(word) >= 2:
+                    return True
+            return False
+
+        def clean_start(name_str, word):
+            return name_str.startswith(word) and len(name_str) - len(word) >= 2
+
+        def desc_hit(text, word):
+            # whole word, allowing simple plurals/gerunds ("reaction" -> "reactions")
+            pattern = rf"(?<![a-z0-9]){re.escape(word)}(?:s|es|ing)?(?![a-z0-9])"
+            return re.search(pattern, text) is not None
+
+        ranked = []
+        for cmd in commands_iter:
+            name = cmd.name.lower()
+            aliases = [a.lower() for a in (cmd.aliases or [])]
+            desc = f"{cmd.help or ''} {cmd.description or ''}".lower()
+            cog = getattr(cmd, "cog", None)
+            cat = (getattr(cog, "category", "") or "").lower()
+            name_tokens = re.split(r"[^a-z0-9]+", name)
+            alias_tokens = [t for a in aliases for t in re.split(r"[^a-z0-9]+", a)]
+            score = 0
+            if len(words) == 1:
+                word = words[0]
+                if name == word:
+                    score = 100
+                elif word in aliases:
+                    score = 90
+                elif clean_start(name, word):
+                    score = 80
+                elif token_hit(name_tokens, word):
+                    score = 70
+                elif any(clean_start(a, word) for a in aliases):
+                    score = 65
+                elif token_hit(alias_tokens, word):
+                    score = 60
+                elif desc_hit(desc, word):
+                    score = 40
+                elif desc_hit(cat, word):
+                    score = 25
+            else:
+                haystack = " ".join([name, *aliases, desc, cat])
+                if all(desc_hit(haystack, w) for w in words):
+                    score = 30 if all(desc_hit(f"{name} {' '.join(aliases)}", w) for w in words) else 20
+            if score:
+                ranked.append((score, name, cmd))
+        ranked.sort(key=lambda row: (-row[0], row[1]))
+        return [cmd for _, _, cmd in ranked[:limit]]
+
+    @commands.command(name="cmdsearch", aliases=["findcmd", "cmdgrep", "searchcmd"],
+                      description="Search commands by name, alias, or description")
+    async def cmdsearch(self, ctx, *, query: str = ""):
+        query = (query or "").strip()
+        if not query:
+            await ui.send(ctx, ui.err("usage: cmdsearch <name or description>"))
+            return
+        matches = self._search_commands(self.bot.commands, query)
+        await ui.send(ctx, ui.help_menu_search(query, matches), 60)
 
     @commands.command(name="cmdinfo", aliases=["cinfo", "hcmd"], description="Show what a command does (or bot health overview)")
     async def cmdinfo(self, ctx, *, name: str = None):
@@ -310,6 +389,68 @@ class General(commands.Cog):
         self._away_reason = reason
         self._away_since = datetime.now()
         await ui.send(ctx, ui.ok(f"away · {reason or 'no reason'}"), 6)
+
+    def _fun_target(self, ctx):
+        """Mentioned user, or the author of the replied-to message."""
+        mentions = getattr(ctx.message, "mentions", None) or []
+        if mentions:
+            return mentions[0]
+        ref = getattr(ctx.message, "reference", None)
+        resolved = getattr(ref, "resolved", None) if ref else None
+        author = getattr(resolved, "author", None)
+        if author is not None:
+            return author
+        return None
+
+    async def _send_fun_gif(self, ctx, query, fallback_builder, text):
+        from core import fun_gifs
+
+        result = await fun_gifs.fetch_random_gif(query)
+        if result:
+            data, name = result
+            await ctx.send(text, file=discord.File(io.BytesIO(data), filename=name))
+        else:
+            # Never fall back to a random/corny gif — send the exact link so
+            # Discord unfurls the one chosen image.
+            url = fun_gifs.fixed_gif_url(query)
+            if url:
+                await ctx.send(f"{text}\n{url}")
+            else:
+                await ctx.send(text)
+        try:
+            await ctx.message.delete()
+        except Exception:
+            pass
+
+    @commands.command(name="bonk", aliases=["whack"], description="Playfully bonk a user with a funny GIF")
+    async def bonk(self, ctx):
+        target = self._fun_target(ctx)
+        if target is None:
+            await ui.send(ctx, ui.err(f"usage: {ui.prefix()}bonk @user"), 6)
+            return
+        from core import fun_gifs
+
+        await self._send_fun_gif(
+            ctx,
+            "bonk",
+            fun_gifs.bonk_gif,
+            f"💥 bonk! {target.mention} got bonked",
+        )
+
+    @commands.command(name="flirt", aliases=["smooch"], description="Send a playful flirty GIF to a user")
+    async def flirt(self, ctx):
+        target = self._fun_target(ctx)
+        if target is None:
+            await ui.send(ctx, ui.err(f"usage: {ui.prefix()}flirt @user"), 6)
+            return
+        from core import fun_gifs
+
+        await self._send_fun_gif(
+            ctx,
+            "flirt",
+            fun_gifs.flirt_gif,
+            f"😘 hey {target.mention}, ur cute",
+        )
 
     def _status_map(self):
         return {

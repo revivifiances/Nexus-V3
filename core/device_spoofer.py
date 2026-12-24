@@ -333,6 +333,7 @@ class HeaderSpoofer:
                 return
             _spoofer  = self
             _original = HTTPClient.request
+            self._original_request = _original
 
             async def _patched_request(http_self, route, *, files=None, form=None, **kwargs):
                 # session is created on login; may be None at cog init
@@ -379,9 +380,16 @@ class HeaderSpoofer:
         self._patched = True
 
     def unpatch(self):
-        if not self._patched:
-            return
-        from discord.http import HTTPClient
-        if hasattr(HTTPClient, '_original_request'):
-            HTTPClient.request = HTTPClient._original_request
-        self._patched = False
+        try:
+            from discord.http import HTTPClient
+            original = getattr(self, "_original_request", None)
+            if original is not None:
+                HTTPClient.request = original
+            try:
+                if getattr(HTTPClient.request, "_despise_patched", False):
+                    delattr(HTTPClient.request, "_despise_patched")
+            except Exception:
+                pass
+            self._patched = False
+        except Exception:
+            pass

@@ -110,12 +110,26 @@ class User(commands.Cog):
         except Exception:
             pass
 
+    def _end_afk(self):
+        """Clear AFK state; returns the number of missed entries logged."""
+        try:
+            missed = len(store.load_json(store.DATA_DIR / "afk_log.json", []))
+        except Exception:
+            missed = 0
+        self._afk = False
+        self._afk_reason = None
+        self._afk_eta = None
+        self._afk_last_reply.clear()
+        self._afk_sent.clear()
+        store.update_section("afk", {"enabled": False})
+        return missed
+
     @commands.Cog.listener()
     async def on_message(self, message):
         if message.author.bot:
             return
         if message.author.id == self.bot.user.id:
-            self._afk_check_self_message(message)
+            await self._afk_check_self_message(message)
             return
         dm = isinstance(message.channel, discord.DMChannel)
         mentioned = self.bot.user in message.mentions
@@ -141,8 +155,8 @@ class User(commands.Cog):
         except Exception as exc:
             print(f"[afk] reply failed: {type(exc).__name__}: {exc}")
 
-    def _afk_check_self_message(self, message):
-        """Silently end AFK the moment you send a real message anywhere."""
+    async def _afk_check_self_message(self, message):
+        """End AFK and send a welcome-back line the moment you talk anywhere."""
         try:
             if not self._afk:
                 return
@@ -165,13 +179,28 @@ class User(commands.Cog):
                 prefixes = ("!",)
             if prefixes and content.startswith(prefixes):
                 return  # command invocations aren't chatting
-            self._afk = False
-            self._afk_reason = None
-            self._afk_eta = None
-            store.update_section("afk", {"enabled": False})
-            print("[afk] ended · you sent a message")
-        except Exception:
-            pass
+            since = self._afk_since_unix
+            away_for = ""
+            if since:
+                mins = max(0, int(time.time()) - int(since)) // 60
+                if mins >= 60:
+                    hours, rem = divmod(mins, 60)
+                    away_for = f" · away {hours}h {rem}m"
+                else:
+                    away_for = f" · away {mins}m"
+            missed = self._end_afk()
+            try:
+                text, secs = ui.ok(
+                    f"welcome back{away_for}"
+                    + (f" · {missed} missed · {prefixes[0] if prefixes else '!'}afklog" if missed else ""),
+                    10,
+                )
+                await message.channel.send(text, delete_after=secs)
+            except Exception:
+                pass
+            print(f"[afk] ended · you sent a message ({missed} missed)")
+        except Exception as exc:
+            print(f"[afk] unafk check failed: {type(exc).__name__}: {exc}")
 
     @commands.command(name="afk", description="Smart AFK — stepped-away auto-reply + digest")
     async def user_afk(self, ctx, *, reason: str = None):
@@ -208,13 +237,14 @@ class User(commands.Cog):
 
     @commands.command(name="unafk", description="Come back from AFK")
     async def unafk(self, ctx):
-        self._afk = False
-        self._afk_reason = None
-        self._afk_eta = None
-        self._afk_last_reply.clear()
-        store.update_section("afk", {"enabled": False})
+        if not self._afk:
+            await ui.send(ctx, ui.note("you're not afk"))
+            return
+        missed = self._end_afk()
         print("[afk] off · manual")
-        await ui.send(ctx, ui.ok("welcome back · check afklog for what you missed"))
+        suffix = (f" · {missed} missed · run {ui.prefix()}afklog"
+                  if missed else "")
+        await ui.send(ctx, ui.ok(f"welcome back{suffix}"))
 
     @commands.command(name="afklog", aliases=["afkdigest"], description="Show what you missed while AFK")
     async def afklog(self, ctx):
@@ -502,6 +532,21 @@ class User(commands.Cog):
     async def avatar(self, ctx, user: discord.User = None):
         u = user or self.bot.user
         await ctx.send(ui.avatar_url(u, size=1024, fmt=None))
+
+    @commands.command(name="banner", description="Show a user's banner")
+    async def banner(self, ctx, user: discord.User = None):
+        target = user or self.bot.user
+        status, profile = await api.request(
+            "GET", f"/users/{target.id}/profile", self.bot.http.token
+        )
+        banner_hash = ((profile or {}).get("user") or {}).get("banner") if status == 200 else None
+        if not banner_hash:
+            await ui.send(ctx, ui.note(f"{getattr(target, 'name', 'user')} has no banner"))
+            return
+        fmt = "gif" if str(banner_hash).startswith("a_") else "png"
+        await ctx.send(
+            f"https://cdn.discordapp.com/banners/{target.id}/{banner_hash}.{fmt}?size=1024"
+        )
 
     @commands.command(name="setbio", description="Set your profile bio")
     async def setbio(self, ctx, *, text: str):

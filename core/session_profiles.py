@@ -70,7 +70,7 @@ PLATFORM_PROFILES = {
     },
     "vr": {
         "platform": "vr", "os": "Windows", "browser": "Discord VR",
-        "device": "", "system_locale": "en-US",
+        "device": "Discord VR", "system_locale": "en-US",
         "browser_user_agent": "DiscordVR/1.0.0 (Windows 10.0.22631)",
         "browser_version": "1.0.0", "os_version": "10.0.22631", "referrer": "", "referring_domain": "",
     },
@@ -259,9 +259,22 @@ def _current_platform() -> str:
         return "desktop"
 
 
+def status_is_managed(platform: str = None) -> bool:
+    """Whether the bot may set/override status for this platform.
+
+    Desktop and web are the user's real Discord client sessions: their
+    status is controlled by the official client, so the bot must never
+    push an override onto them.
+    """
+    platform = ((platform or _current_platform()) or "desktop").lower()
+    return platform not in ("desktop", "web")
+
+
 def get_status_override(platform: str = None) -> Optional[str]:
     """Explicit per-platform status, or None when the platform is on auto."""
     platform = ((platform or _current_platform()) or "desktop").lower()
+    if not status_is_managed(platform):
+        return None
     try:
         cfg = store.section("session") or {}
         overrides = cfg.get("status_by_platform") or {}
@@ -272,13 +285,17 @@ def get_status_override(platform: str = None) -> Optional[str]:
 
 
 def set_status_override(platform: str, status: str):
+    platform = (platform or "desktop").lower()
+    if not status_is_managed(platform):
+        return False
     cfg = store.load_config()
     block = cfg.get("session") or {}
     overrides = dict(block.get("status_by_platform") or {})
-    overrides[(platform or "desktop").lower()] = status
+    overrides[platform] = status
     block["status_by_platform"] = overrides
     cfg["session"] = block
     store.save_config(cfg)
+    return True
 
 
 def clear_status_override(platform: str):
@@ -298,7 +315,8 @@ def list_status_overrides() -> dict:
         return {
             str(p): str(s)
             for p, s in overrides.items()
-            if str(s).lower() in VALID_STATUSES
+            if str(p).lower() not in ("desktop", "web")
+            and str(s).lower() in VALID_STATUSES
         }
     except Exception:
         return {}

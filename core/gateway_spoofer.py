@@ -81,11 +81,13 @@ PLATFORM_CONFIGS = {
         "referring_domain": "",
     },
     "vr": {
-        # despise PCVR variant (headers.py: DiscordVR/1.0.0 (Windows 10.0.22631),
-        # os=Windows, browser=Discord VR, browser_version=1.0.0).
+        # Matching the VR client properties Discord uses to tag a connection
+        # as the vr platform. device must be "Discord VR": an empty device
+        # made Discord bucket the session under desktop, where the official
+        # client's DND status then overrode it.
         "os": "Windows",
         "browser": "Discord VR",
-        "device": "",
+        "device": "Discord VR",
         "system_locale": "en-US",
         "browser_user_agent": "DiscordVR/1.0.0 (Windows 10.0.22631)",
         "browser_version": "1.0.0",
@@ -220,29 +222,33 @@ class GatewaySpoofer:
                     _status = _effective_status(platform)
                 except Exception:
                     _override, _status = None, "online"
+                # Presence in IDENTIFY must use the modern `activities` array.
+                # The legacy `game` field made Discord ignore the presence
+                # block, so the new session inherited the account's stored
+                # status (desktop DND) instead of its own override.
+                _acts = []
+                if state._activity is not None:
+                    try:
+                        _acts = [state._activity.to_dict()]
+                    except Exception:
+                        _acts = []
+
+                def _presence(st: str) -> dict:
+                    return {
+                        "status": st,
+                        "activities": list(_acts),
+                        "since": 0 if st == "idle" else None,
+                        "afk": st == "idle",
+                    }
+
                 if _override is not None:
                     # Explicit per-platform choice wins over everything.
-                    payload["d"]["presence"] = {
-                        "status": _status,
-                        "game": state._activity,
-                        "since": 0,
-                        "afk": _status == "idle",
-                    }
+                    payload["d"]["presence"] = _presence(_status)
                 elif platform in spoofer._force_online_platforms:
                     # VR locked green: ignore local idle/invisible for gateway
-                    payload["d"]["presence"] = {
-                        "status": "online",
-                        "game": state._activity,
-                        "since": 0,
-                        "afk": False,
-                    }
+                    payload["d"]["presence"] = _presence("online")
                 elif state._activity is not None or state._status is not None:
-                    payload["d"]["presence"] = {
-                        "status": state._status,
-                        "game": state._activity,
-                        "since": 0,
-                        "afk": False,
-                    }
+                    payload["d"]["presence"] = _presence(state._status or "online")
                 if state._intents is not None:
                     payload["d"]["intents"] = state._intents.value
                 if self.shard_id is not None and self.shard_count is not None:
@@ -380,6 +386,63 @@ class GatewaySpoofer:
                     live_parsers["GUILD_MEMBER_LIST_UPDATE"] = _handler.__get__(conn, type(conn))
             except Exception:
                 pass
+
+            # SESSIONS_REPLACE carries the current user's own per-session
+            # statuses. Discord never sends PRESENCE_UPDATE for the user's
+            # own presence, so without this parser the session cog cannot
+            # notice when its status is dragged away (e.g. a manual Idle on
+            # another client changes the account baseline).
+            def _parse_sessions_replace(self, data):
+                try:
+                    self.dispatch("sessions_replace", data)
+                except Exception:
+                    pass
+
+            if not hasattr(ConnectionState, "parse_sessions_replace"):
+                ConnectionState.parse_sessions_replace = _parse_sessions_replace
+
+            # Also capture our own session status from READY so the bot knows
+            # the current dot (needed when desktop/web is left to the official
+            # client and the bot only wants to update its activity card).
+            try:
+                _orig_parse_ready = getattr(ConnectionState, "parse_ready", None)
+                if _orig_parse_ready is not None and not getattr(
+                    _orig_parse_ready, "_nexus_wrapped", False
+                ):
+                    def _parse_ready(self, data):
+                        try:
+                            sid = data.get("session_id")
+                            for item in data.get("sessions") or []:
+                                if (
+                                    isinstance(item, dict)
+                                    and str(item.get("session_id")) == str(sid)
+                                ):
+                                    st = str(item.get("status") or "").lower()
+                                    if st:
+                                        self._nexus_own_status = st
+                                    break
+                        except Exception:
+                            pass
+                        return _orig_parse_ready(self, data)
+
+                    _parse_ready._nexus_wrapped = True
+                    ConnectionState.parse_ready = _parse_ready
+                    self._original_parse_ready = _orig_parse_ready
+            except Exception:
+                pass
+            try:
+                from discord.state import ConnectionState as _ConnectionState
+                _sess_handler = getattr(_ConnectionState, "parse_sessions_replace", None)
+                conn = getattr(bot, "_connection", None) if bot is not None else None
+                live_parsers = getattr(conn, "parsers", None)
+                if (
+                    _sess_handler is not None
+                    and isinstance(live_parsers, dict)
+                    and "SESSIONS_REPLACE" not in live_parsers
+                ):
+                    live_parsers["SESSIONS_REPLACE"] = _sess_handler.__get__(conn, type(conn))
+            except Exception:
+                pass
             self._patched = True
             print(f"[GatewaySpoofer] Patched DiscordWebSocket.identify with platform: {self.get_platform()} "
                   f"(presence wrapper afk-safe, forwards {list(spoofer._presence_kwargs)})")
@@ -404,6 +467,10 @@ class GatewaySpoofer:
                 from discord.state import ConnectionState
                 if hasattr(ConnectionState, "parse_guild_member_list_update"):
                     delattr(ConnectionState, "parse_guild_member_list_update")
+                if hasattr(ConnectionState, "parse_sessions_replace"):
+                    delattr(ConnectionState, "parse_sessions_replace")
+                if getattr(self, "_original_parse_ready", None) is not None:
+                    ConnectionState.parse_ready = self._original_parse_ready
             except Exception:
                 pass
             self._patched = False

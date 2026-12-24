@@ -25,9 +25,9 @@ from core import api, handler, store, ui
 
 # Nevermore's four gift-link shapes.
 GIFT_RES = (
-    re.compile(r"discord\.gift/([a-zA-Z0-9]{16,24})"),
-    re.compile(r"discord(?:app)?\.com/gifts/([a-zA-Z0-9]{16,24})"),
-    re.compile(r"discord\.com/billing/promotions/([a-zA-Z0-9]{16,24})"),
+    re.compile(r"discord\.gift/([a-zA-Z0-9]{6,40})"),
+    re.compile(r"discord(?:app)?\.com/gifts/([a-zA-Z0-9]{6,40})"),
+    re.compile(r"discord\.com/billing/promotions/([a-zA-Z0-9]{6,40})"),
 )
 
 GIVEAWAY_KEYWORDS = ("giveaway", "react to enter", "react 🎉", "winner will be")
@@ -100,28 +100,79 @@ class Sniper(commands.Cog):
         return bool(store.section("gifts").get("enabled"))
 
     # --- commands -----------------------------------------------------
-    @commands.group(name="sniper", aliases=["nitro"], invoke_without_command=True,
-                    description="Nitro gift sniper menu")
-    async def sniper(self, ctx):
+    def _menu_text(self) -> str:
         cfg = store.section("gifts")
         state = load_state()
-        await ui.send(ctx, ui.panel("nitro sniper", [
-            f"{'on' if self._enabled() else 'off'} · delay {cfg.get('delay', 1.5)}s",
+        status = "on" if self._enabled() else "off"
+        return ui.panel("nitro sniper", [
+            f"status  · {status}",
+            f"delay   · {cfg.get('delay', 0.0)}s",
             f"claimed {state['claimed']} · tried {state['tried']} · cached {len(self._seen)}",
-            "on/off · toggle",
-            "stats · claim history",
-            "clear · wipe seen-code cache",
-        ]))
+            "nitro on|off · toggle",
+            "nitro delay <seconds> · claim delay",
+            "nitro stats · claim history",
+            "nitro clear · wipe seen-code cache",
+        ])
 
-    @sniper.command(name="on", aliases=["enable"], description="Enable the gift sniper")
+    async def _set_enabled(self, ctx, enabled: bool):
+        store.update_section("gifts", {"enabled": bool(enabled)})
+        await ui.send(ctx, ui.ok(f"nitro sniper {'on' if enabled else 'off'}"))
+
+    async def _handle_arg(self, ctx, arg: str) -> bool:
+        words = (arg or "").strip().split()
+        if not words:
+            return False
+        cmd = words[0].lower()
+        if cmd in ("on", "enable", "start", "1", "true"):
+            await self._set_enabled(ctx, True)
+            return True
+        if cmd in ("off", "disable", "stop", "0", "false"):
+            await self._set_enabled(ctx, False)
+            return True
+        if cmd in ("stats", "status", "last"):
+            await self.sniper_stats(ctx)
+            return True
+        if cmd in ("clear", "reset"):
+            await self.sniper_clear(ctx)
+            return True
+        if cmd in ("delay", "speed") and len(words) > 1:
+            try:
+                value = max(0.0, min(float(words[1]), 10.0))
+            except ValueError:
+                await ui.send(ctx, ui.err("nitro delay <0-10 seconds>"))
+                return True
+            store.update_section("gifts", {"delay": value})
+            await ui.send(ctx, ui.ok(f"nitro delay set to {value:g}s"))
+            return True
+        if cmd in ("toggle", "t"):
+            await self._set_enabled(ctx, not self._enabled())
+            return True
+        return False
+
+    @commands.group(name="sniper", aliases=["nitro"], invoke_without_command=True,
+                    description="Nitro gift sniper menu")
+    async def sniper(self, ctx, *, arg: str = ""):
+        if await self._handle_arg(ctx, arg):
+            return
+        await ui.send(ctx, self._menu_text())
+
+    @sniper.command(name="on", aliases=["enable", "start"], description="Enable the gift sniper")
     async def sniper_on(self, ctx):
-        store.update_section("gifts", {"enabled": True})
-        await ui.send(ctx, ui.ok("nitro sniper on"))
+        await self._set_enabled(ctx, True)
 
-    @sniper.command(name="off", aliases=["disable"], description="Disable the gift sniper")
+    @sniper.command(name="off", aliases=["disable", "stop"], description="Disable the gift sniper")
     async def sniper_off(self, ctx):
-        store.update_section("gifts", {"enabled": False})
-        await ui.send(ctx, ui.ok("nitro sniper off"))
+        await self._set_enabled(ctx, False)
+
+    @sniper.command(name="delay", description="Set claim delay in seconds")
+    async def sniper_delay(self, ctx, value: float = None):
+        if value is None:
+            await ui.send(ctx, ui.note(
+                f"delay {store.section('gifts').get('delay', 0.0)}s"))
+            return
+        value = max(0.0, min(float(value), 10.0))
+        store.update_section("gifts", {"delay": value})
+        await ui.send(ctx, ui.ok(f"nitro delay set to {value:g}s"))
 
     @sniper.command(name="stats", description="Sniper stats and last attempts")
     async def sniper_stats(self, ctx):
@@ -141,8 +192,10 @@ class Sniper(commands.Cog):
 
     # old menu kept so `!gift` still shows something useful
     @commands.command(name="gift", aliases=["ns"], description="Gift sniper menu (alias of sniper)")
-    async def gift_alias(self, ctx):
-        await self.sniper(ctx)
+    async def gift_alias(self, ctx, *, arg: str = ""):
+        if await self._handle_arg(ctx, arg):
+            return
+        await ui.send(ctx, self._menu_text())
 
     @commands.group(name="gwsniper", aliases=["gws"], invoke_without_command=True,
                     description="Giveaway sniper (auto-🎉 on giveaway keywords)")
@@ -191,7 +244,7 @@ class Sniper(commands.Cog):
     async def _claim(self, code: str, message):
         state = load_state()
         state["tried"] += 1
-        delay = float(store.section("gifts").get("delay", 1.5) or 0)
+        delay = float(store.section("gifts").get("delay", 0.0) or 0)
         if delay > 0:
             await asyncio.sleep(min(delay, 10.0))
         ok, status, body = await api.redeem_gift(
@@ -206,12 +259,16 @@ class Sniper(commands.Cog):
                 self.bot.http.token, code, message.channel.id
             )
         stamp = time.strftime("%H:%M:%S")
+        reason = ""
+        if isinstance(body, dict) and body.get("message"):
+            reason = str(body.get("message"))[:60]
         if ok and status == 200:
             state["claimed"] += 1
             state["last"].insert(0, f"{stamp} claimed {code}")
             note = f"-- redeemed {code} --"
         else:
-            state["last"].insert(0, f"{stamp} missed {code} (HTTP {status})")
+            detail = f" · {reason}" if reason else ""
+            state["last"].insert(0, f"{stamp} missed {code} (HTTP {status}{detail})")
             note = "-- invalid/taken --"
         state["last"] = state["last"][:50]
         save_state(state)
