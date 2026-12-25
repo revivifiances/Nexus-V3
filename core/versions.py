@@ -39,6 +39,7 @@ SCAN_WORKERS = 24
 # still fetched + cached for a day; this only covers a fully offline boot.
 FALLBACK_BUILD = 700817
 FALLBACK_CHROME = "160"
+FALLBACK_FIREFOX = "147.0"
 
 # Official Discord Windows desktop identity (discord 1.0.9275 era).
 FALLBACK_DESKTOP = {
@@ -153,6 +154,14 @@ def _fetch_chrome_major():
     return data["versions"][0]["version"].split(".")[0]
 
 
+def _fetch_firefox_version():
+    data = json.loads(
+        _get_text("https://product-details.mozilla.org/1.0/firefox_versions.json")
+    )
+    value = str(data.get("LATEST_FIREFOX_VERSION") or "").strip()
+    return value or None
+
+
 def _chromium_for_electron(electron_version):
     try:
         major = int(str(electron_version).split(".")[0])
@@ -206,10 +215,12 @@ def _fetch_desktop():
 
 
 def _fetch_all():
-    out = {"build_number": None, "chrome_major": None, "desktop": None}
-    with ThreadPoolExecutor(max_workers=3) as pool:
+    out = {"build_number": None, "chrome_major": None, "firefox_version": None,
+           "desktop": None}
+    with ThreadPoolExecutor(max_workers=4) as pool:
         build = pool.submit(_fetch_build_number)
         chrome = pool.submit(_fetch_chrome_major)
+        firefox = pool.submit(_fetch_firefox_version)
         desktop = pool.submit(_fetch_desktop)
         try:
             out["build_number"] = build.result(timeout=SCAN_BUDGET + 2)
@@ -217,6 +228,10 @@ def _fetch_all():
             pass
         try:
             out["chrome_major"] = chrome.result(timeout=FETCH_TIMEOUT + 2)
+        except Exception:
+            pass
+        try:
+            out["firefox_version"] = firefox.result(timeout=FETCH_TIMEOUT + 2)
         except Exception:
             pass
         try:
@@ -234,7 +249,7 @@ def _load():
     return data if isinstance(data, dict) else {}
 
 
-def _save(build, chrome, desktop=None):
+def _save(build, chrome, desktop=None, firefox=None):
     try:
         payload = {
             "build_number": build,
@@ -243,6 +258,8 @@ def _save(build, chrome, desktop=None):
         }
         if isinstance(desktop, dict):
             payload["desktop"] = desktop
+        if firefox:
+            payload["firefox_version"] = firefox
         store.save_json(_cache_path(), payload)
     except Exception:
         pass
@@ -266,13 +283,14 @@ def resolve(force=False):
     cached = {} if force else _load()
     build = cached.get("build_number")
     chrome = cached.get("chrome_major")
+    firefox = cached.get("firefox_version")
     desktop = cached.get("desktop") if isinstance(cached.get("desktop"), dict) else None
     try:
         age = time.time() - float(cached.get("fetched") or 0)
     except (TypeError, ValueError):
         age = float("inf")
 
-    complete = bool(build and chrome and desktop)
+    complete = bool(build and chrome and firefox and desktop)
     stale = force or age > TTL or (not complete and age > RETRY)
     if stale:
         try:
@@ -281,10 +299,11 @@ def resolve(force=False):
             fresh = {}
         build = fresh.get("build_number") or build
         chrome = fresh.get("chrome_major") or chrome
+        firefox = fresh.get("firefox_version") or firefox
         fresh_desktop = fresh.get("desktop")
         if isinstance(fresh_desktop, dict):
             desktop = fresh_desktop
-        _save(build, chrome, desktop)
+        _save(build, chrome, desktop, firefox)
 
     desktop = desktop or {}
     client_version = str(desktop.get("client_version") or FALLBACK_DESKTOP["client_version"])
@@ -302,6 +321,7 @@ def resolve(force=False):
     _resolved = {
         "build_number": resolved_build,
         "chrome_major": str(chrome) if chrome else FALLBACK_CHROME,
+        "firefox_version": str(firefox) if firefox else FALLBACK_FIREFOX,
         "live": bool(build or desktop.get("build_number")),
         "desktop_version": client_version,
         "electron_version": electron,
@@ -325,6 +345,10 @@ def build_number():
 
 def chrome_major():
     return _resolved_or_default()["chrome_major"]
+
+
+def firefox_version():
+    return _resolved_or_default().get("firefox_version") or FALLBACK_FIREFOX
 
 
 def desktop_version():
@@ -367,6 +391,14 @@ def mac_desktop_ua():
     )
 
 
+def firefox_ua():
+    """Windows Firefox UA matching the live Firefox release."""
+    return (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:"
+        f"{firefox_version()}) Gecko/20100101 Firefox/{firefox_version()}"
+    )
+
+
 def modernize_ua(ua):
     """Rewrite the Chrome version inside a Chromium UA to the live major.
 
@@ -394,6 +426,8 @@ def ua_for_profile(profile):
         if os_name == "Mac OS X":
             return mac_desktop_ua()
         return desktop_ua()
+    if browser == "Firefox" or "Firefox/" in raw:
+        return firefox_ua()
     return modernize_ua(raw)
 
 
@@ -426,6 +460,10 @@ def enrich_profile(name, profile):
         match = re.search(r"Chrome/([0-9.]+)", p["ua"])
         if match:
             p["browser_version"] = match.group(1)
+    elif p.get("browser") == "Firefox" or "Firefox/" in p["ua"]:
+        match = re.search(r"Firefox/([0-9.]+)", p["ua"])
+        if match:
+            p["browser_version"] = match.group(1)
     return p
 
 
@@ -437,6 +475,9 @@ def browser_version_for(p):
     match = re.search(r"Chrome/([0-9.]+)", ua or "")
     if match:
         return match.group(1)
+    ff = re.search(r"Firefox/([0-9.]+)", ua or "")
+    if ff:
+        return ff.group(1)
     return p.get("browser_version") or ""
 
 
@@ -493,6 +534,20 @@ def tls_impersonate(profile="desktop"):
         return "chrome120"
 
     profile = (profile or "desktop").lower()
+    if profile in ("firefox", "ff") or profile.startswith("firefox"):
+        ff = sorted(
+            (int(v[len("firefox"):]), v)
+            for v in values
+            if v.startswith("firefox") and v[len("firefox"):].isdigit()
+        )
+        if ff:
+            try:
+                major = int(str(firefox_version()).split(".")[0])
+            except (TypeError, ValueError):
+                major = 0
+            below = [v for n, v in ff if n <= major]
+            return below[-1] if below else ff[-1][1]
+        return "firefox147"
     if profile == "ios":
         ios = sorted(v for v in values if v.startswith("safari") and v.endswith("_ios"))
         if ios:

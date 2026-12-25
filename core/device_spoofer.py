@@ -120,6 +120,19 @@ def _profiles_base():
             'timezone':        'America/New_York',
             'release_channel': 'stable',
         },
+        'firefox': {
+            # Firefox web session: for tokens authenticated from Firefox, so
+            # REST + gateway identity matches the source browser instead of
+            # tripping Discord's session/source mismatch check.
+            'os':              'Windows',
+            'browser':         'Firefox',
+            'device':          '',
+            'os_version':      '10',
+            'ua':              '',
+            'locale':          'en-US',
+            'timezone':        'America/New_York',
+            'release_channel': 'stable',
+        },
         'xbox': {
             'os':              'Console',
             'browser':         'Discord Embedded',
@@ -230,9 +243,13 @@ def _browser_version_for(p: dict) -> str:
             return _versions.electron_version()
         except Exception:
             return p.get('browser_version') or ''
-    match = re.search(r'Chrome/([0-9.]+)', p.get('ua', '') or '')
+    ua = p.get('ua', '') or ''
+    match = re.search(r'Chrome/([0-9.]+)', ua)
     if match and 'Discord Client' not in (p.get('browser') or ''):
         return match.group(1)
+    ff = re.search(r'Firefox/([0-9.]+)', ua)
+    if ff:
+        return ff.group(1)
     return p.get('browser_version') or ''
 
 

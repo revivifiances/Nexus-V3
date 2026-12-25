@@ -40,6 +40,18 @@ PLATFORM_CONFIGS = {
         "referring_domain": "",
         "release_channel": "stable",
     },
+    "firefox": {
+        "os": "Windows",
+        "browser": "Firefox",
+        "device": "",
+        "system_locale": "en-US",
+        "browser_user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:147.0) Gecko/20100101 Firefox/147.0",
+        "browser_version": "147.0",
+        "os_version": "10",
+        "referrer": "",
+        "referring_domain": "",
+        "release_channel": "stable",
+    },
     "ios": {
         "os": "iOS",
         "browser": "Discord iOS",

@@ -32,7 +32,7 @@ class SessionProfiles(commands.Cog):
         # Desktop/web are the real Discord client sessions; drop any stale
         # status override so the bot never pushes a dot onto them.
         try:
-            for _unmanaged in ("desktop", "web"):
+            for _unmanaged in ("desktop", "web", "firefox"):
                 if _unmanaged in list_status_overrides():
                     clear_status_override(_unmanaged)
                     print(f"[SessionProfiles] cleared {_unmanaged} status override "
@@ -518,6 +518,11 @@ class SessionProfiles(commands.Cog):
     @session.command(name="web", description="Switch session to web [status]")
     async def web(self, ctx, status: str = None):
         await self._select(ctx, "web", status)
+
+    @session.command(name="firefox", aliases=["ff"],
+                     description="Switch session to Firefox web [status]")
+    async def firefox(self, ctx, status: str = None):
+        await self._select(ctx, "firefox", status)
 
     @session.command(name="ios", description="Switch session to iOS [status]")
     async def ios(self, ctx, status: str = None):

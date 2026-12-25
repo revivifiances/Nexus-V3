@@ -44,6 +44,12 @@ PLATFORM_PROFILES = {
         "browser_user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/160.0.0.0 Safari/537.36",
         "browser_version": "160.0.0.0", "os_version": "10", "referrer": "", "referring_domain": "",
     },
+    "firefox": {
+        "platform": "firefox", "os": "Windows", "browser": "Firefox",
+        "device": "", "system_locale": "en-US",
+        "browser_user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:147.0) Gecko/20100101 Firefox/147.0",
+        "browser_version": "147.0", "os_version": "10", "referrer": "", "referring_domain": "",
+    },
     "ios": {
         "platform": "ios", "os": "iOS", "browser": "Discord iOS",
         "device": "iPhone16,2", "system_locale": "en-US",
@@ -267,7 +273,7 @@ def status_is_managed(platform: str = None) -> bool:
     push an override onto them.
     """
     platform = ((platform or _current_platform()) or "desktop").lower()
-    return platform not in ("desktop", "web")
+    return platform not in ("desktop", "web", "firefox")
 
 
 def get_status_override(platform: str = None) -> Optional[str]:
@@ -315,7 +321,7 @@ def list_status_overrides() -> dict:
         return {
             str(p): str(s)
             for p, s in overrides.items()
-            if str(p).lower() not in ("desktop", "web")
+            if str(p).lower() not in ("desktop", "web", "firefox")
             and str(s).lower() in VALID_STATUSES
         }
     except Exception:
